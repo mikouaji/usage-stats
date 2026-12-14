@@ -6,6 +6,17 @@ refill:
 - **Claude Code**: the 5-hour session, the weekly limits (all models and per model), and limit resets you can use.
 - **OpenCode**: the Go 5-hour, weekly and monthly limits, and the Zen balance.
 
+<p>
+  <img src="docs/screenshots/full.png" width="360" alt="The full view: Claude Code with its 5-hour, weekly and Fable limits, and OpenCode with its 5-hour, weekly and monthly limits and the Zen balance in the header. Each limit has a bar, the percent used and the time until it resets.">
+  <img src="docs/screenshots/ratelimited.png" width="360" alt="The same window while Anthropic rate-limits the usage endpoint: the Claude numbers are dimmed, marked as of an earlier time, with the next retry time in red.">
+</p>
+<p>
+  <img src="docs/screenshots/compact.png" width="300" alt="Compact mode: one bar each for the Claude and OpenCode 5-hour limits, with percent and time until reset.">
+</p>
+
+The full view, the same view while Anthropic rate-limits the usage endpoint (the last numbers stay, dimmed, with
+their age), and compact mode. Screenshots use sample data.
+
 Click the tray icon to show or hide the window. Drag it by its top bar and resize it from any edge; it remembers both.
 **Compact** (header button, tray menu or settings) shows only the two 5-hour limits; it keeps its own size. The tray
 menu and the settings also switch always-on-top and all-desktops (off pins the window to the desktop where you open
@@ -65,6 +76,7 @@ wails3 task install   # ~/.local/bin/usage-stats, a launcher entry and the icon
 wails3 task run       # build and start
 wails3 task test      # Go tests and the frontend type check
 wails3 task icon      # redraw build/appicon.png
+wails3 task screenshots   # retake docs/screenshots/*.png with sample data (headless KWin)
 wails3 task release VERSION=0.1.0   # dist/usage-stats-0.1.0-linux-{amd64,arm64}.tar.gz and SHA256SUMS
 ```
 
@@ -169,6 +181,7 @@ internal/autostart/        login autostart entry
 internal/icon/             tray and app icon (two rings)
 frontend/                  Vue 3 + Vite UI (styles in src/theme.css)
 docs/design/previews.html  appearance picker
+docs/screenshots/          README screenshots (sample data; `wails3 task screenshots`)
 docs/research/             how the two services' usage data was found
 test/nested/               end-to-end checks in a headless nested KWin
 tools/genicon/             writes build/appicon.png

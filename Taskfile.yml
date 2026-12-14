@@ -34,6 +34,17 @@ tasks:
     cmds:
       - go run ./tools/genicon
 
+  screenshots:
+    desc: Retakes docs/screenshots/*.png with sample data in a headless KWin
+    deps: [build]
+    cmds:
+      - |
+        out=$(test/nested/run.sh screens | sed -n 's/^logs: //p')
+        mkdir -p docs/screenshots
+        for f in "$out"/readme-*.png; do cp "$f" "docs/screenshots/$(basename "$f" | sed 's/^readme-//')"; done
+        rm -rf "$(dirname "$out")"
+        ls -l docs/screenshots
+
   install:
     desc: Builds and installs the app for the current user (~/.local/bin and a launcher entry)
     deps: [build]
