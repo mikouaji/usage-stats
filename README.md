@@ -14,6 +14,9 @@ it).
 Each bar has a thin tick that shows how far through its window the clock is. When the fill is past the tick you are
 using the limit faster than it refills.
 
+For scripts and AI agents there is a command-line mode that prints the numbers and exits; see
+[Command line](#command-line).
+
 The tray icon has two rings: the outer one fills with the Claude 5-hour usage, the inner one with the OpenCode 5-hour
 usage. Each turns orange from 75% and red from 90%; a grey ring has no data. Hovering the icon shows one line per
 service with its 5-hour usage and reset time.
@@ -73,6 +76,40 @@ Settings and window state are in `~/.config/usage-stats/config.json`. The refres
 1 to 60). The header shows when the next refresh happens. **Reset window size** in the tray menu goes back to fitting
 the window to its content.
 
+## Command line
+
+```sh
+usage-stats status                 # aligned text
+usage-stats status --json          # one JSON document, for scripts and agents
+usage-stats status --cached        # only what is cached; never contacts the services
+usage-stats status --max-age 10m   # reuse numbers up to 10 minutes old (default: the refresh interval)
+usage-stats help
+```
+
+```
+Claude Code (Pro)
+  5-hour  41%  resets 2030-01-07 14:00 (in 3h 2m)
+  Weekly  12%  resets 2030-01-14 10:00 (in 6d 23h)
+  Fable    9%  resets 2030-01-14 10:00 (in 6d 23h)
+  Limit resets: 0
+
+OpenCode (Go)
+  5-hour    0%  not started
+  Weekly    5%  resets 2030-01-14 01:00 (in 6d 15h)
+  Monthly  42%  resets 2030-02-05 10:30 (in 29d)
+  Zen balance: $12.40
+```
+
+`status` doesn't open a window and needs no desktop session, so it works over SSH and from agents. It shares the
+cache and the rate-limit back-off with the tray app: numbers younger than `--max-age` (default: the refresh interval,
+minimum 1 minute) and services that are backing off come from the cache, so calling it often adds no requests. Exit
+codes: 0 numbers printed, 1 no numbers for any service, 2 bad arguments. Parallel runs and the app take turns on the
+cache through a file lock, so a run that waited reuses the numbers the other one just read.
+
+**For AI agents:** point your model at [`llms.txt`](llms.txt)
+(`https://raw.githubusercontent.com/mikouaji/usage-stats/main/llms.txt`). It describes the command, the JSON fields
+and how to use them, for example to check the 5-hour and weekly limits before a long task.
+
 ## How it reads the data
 
 No passwords or cookies are entered anywhere. The app reads the sign-ins the two CLIs already keep, on every poll,
@@ -96,7 +133,8 @@ Anthropic rate-limits the usage endpoint per account, and answers `429` with `Re
 - never lets the refresh button force a read during a back-off, or within a minute of the last read (the header says
   when the skipped service is read next);
 - keeps the last numbers, the schedule and the back-off in `~/.cache/usage-stats/state.json`, so restarting the app
-  shows the cached numbers and doesn't read the services early;
+  shows the cached numbers and doesn't read the services early. The app and `usage-stats status` both use this file:
+  each takes over a newer read from the other instead of reading the service again;
 - while a read fails, keeps showing the previous numbers, dimmed, with "as of HH:MM" in the header. A weekly or
   monthly window that has reset since then shows its next reset time.
 
@@ -118,6 +156,8 @@ refresh, on hide and on quit.
 
 ```
 main.go, app.go            app, window, show/hide, settings
+cli.go                     `usage-stats status` and its JSON shape
+llms.txt                   instructions for AI agents
 tray.go                    tray icon, menu and tooltip
 internal/usage/            providers (claude.go, opencode.go, fake.go) and the poller
 internal/wm/               KWin scripting: keep above, desktops, position
@@ -136,7 +176,7 @@ tools/genicon/             writes build/appicon.png
 ## Tests
 
 ```sh
-wails3 task test                        # Go tests and the frontend type check
+wails3 task test                        # Go tests (incl. the CLI) and the frontend type check
 test/nested/run.sh look                 # screenshots (normal, compact); a resize is remembered
 test/nested/run.sh desktops             # pinning to all desktops or one, and back to it after a restart
 test/nested/run.sh tray                 # tray click show/hide, second launch, autostart kept on logout

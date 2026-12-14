@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"sync"
 	"time"
 
@@ -65,15 +64,10 @@ type AppService struct {
 
 func NewAppService(store *config.Store) *AppService {
 	s := &AppService{store: store, restoreDesktop: true, userSized: map[string]bool{}}
-	providers := []usage.Provider{&usage.Claude{}, &usage.OpenCode{}}
-	cache := usage.DefaultCachePath()
-	if fake := os.Getenv("USAGE_STATS_FAKE"); fake != "" && fake != "0" {
-		providers = []usage.Provider{usage.Fake{Provider: "claude", RateLimited: fake == "ratelimited"}, usage.Fake{Provider: "opencode"}}
-		cache = ""
-	}
+	providers, cache := newProviders()
 	s.poller = usage.NewPoller(
 		providers,
-		func() time.Duration { return time.Duration(store.Settings().RefreshMinutes) * time.Minute },
+		func() time.Duration { return store.Settings().RefreshInterval() },
 		cache,
 		s.onSnapshot,
 	)

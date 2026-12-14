@@ -22,6 +22,11 @@ func init() {
 }
 
 func main() {
+	// `usage-stats status` and `usage-stats help` print and exit without
+	// starting the app.
+	if handled, code := runCLI(os.Args[1:], os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
 	autostarted := slices.Contains(os.Args[1:], "--autostart")
 
 	store, err := config.Load()

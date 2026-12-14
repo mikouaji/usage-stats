@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 const (
@@ -27,6 +28,11 @@ type Settings struct {
 	AllDesktops bool `json:"allDesktops"`
 	// Compact shows only the two 5-hour limits.
 	Compact bool `json:"compact"`
+}
+
+// RefreshInterval is how often the services are read.
+func (s Settings) RefreshInterval() time.Duration {
+	return time.Duration(s.RefreshMinutes) * time.Minute
 }
 
 // Mode names the window layout, for per-mode sizes.

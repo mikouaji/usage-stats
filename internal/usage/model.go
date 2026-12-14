@@ -47,6 +47,26 @@ type Limit struct {
 	Note string `json:"note,omitempty"`
 }
 
+// NextReset is when the window refills next. For numbers read before a
+// weekly or monthly reset that has since passed, it rolls on to the next
+// reset: a month later for monthly windows, WindowSeconds later for weekly
+// ones. A 5-hour window starts again only with the next request, so its
+// time stays. frontend/src/lib/format.ts nextReset follows the same rule.
+func (l Limit) NextReset(now time.Time) *time.Time {
+	if l.ResetsAt == nil || l.ResetsAt.After(now) || l.Window == WindowFiveHour || l.WindowSeconds <= 0 {
+		return l.ResetsAt
+	}
+	t := *l.ResetsAt
+	for i := 0; i < 400 && !t.After(now); i++ {
+		if l.Window == WindowMonthly {
+			t = t.AddDate(0, 1, 0)
+		} else {
+			t = t.Add(time.Duration(l.WindowSeconds) * time.Second)
+		}
+	}
+	return &t
+}
+
 // ResetGrant is one batch of manual limit resets that the account was given.
 type ResetGrant struct {
 	ID        string     `json:"id"`
@@ -68,6 +88,24 @@ type Resets struct {
 	Grants   []ResetGrant `json:"grants"`
 	// CooldownUntil is set when a reset was used and the next one must wait.
 	CooldownUntil *time.Time `json:"cooldownUntil"`
+}
+
+// Available counts the resets that can be used now and returns the soonest
+// expiry among them.
+func (r *Resets) Available(now time.Time) (left int, firstExpiry *time.Time) {
+	if r == nil || !r.Eligible {
+		return 0, nil
+	}
+	for _, g := range r.Grants {
+		if g.Paused || g.Left <= 0 || (g.EndsAt != nil && !g.EndsAt.After(now)) {
+			continue
+		}
+		left += g.Left
+		if g.EndsAt != nil && (firstExpiry == nil || g.EndsAt.Before(*firstExpiry)) {
+			firstExpiry = g.EndsAt
+		}
+	}
+	return left, firstExpiry
 }
 
 // Balance is a prepaid credit balance, such as OpenCode Zen.

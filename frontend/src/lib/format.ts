@@ -54,14 +54,16 @@ export function resetTitle(iso: string | null | undefined, now: number, style: D
 
 /**
  * The reset time to show. A weekly or monthly window that has reset since
- * the numbers were read rolls on to its next reset. A 5-hour window starts
- * again with the next request, so its time stays as it was.
+ * the numbers were read rolls on to its next reset: a month later for
+ * monthly windows, windowSeconds later for weekly ones. A 5-hour window
+ * starts again with the next request, so its time stays as it was. Same
+ * rule as Limit.NextReset in internal/usage/model.go.
  */
-export function nextReset(iso: string | null | undefined, windowSeconds: number, now: number): string | null {
+export function nextReset(iso: string | null | undefined, window: string, windowSeconds: number, now: number): string | null {
   if (!iso) return null;
   const d = new Date(iso);
-  if (d.getTime() > now || windowSeconds < 86400) return iso;
-  const monthly = windowSeconds > 20 * 86400;
+  if (d.getTime() > now || window === "five_hour" || windowSeconds <= 0) return iso;
+  const monthly = window === "monthly";
   for (let i = 0; i < 400 && d.getTime() <= now; i++) {
     if (monthly) d.setMonth(d.getMonth() + 1);
     else d.setTime(d.getTime() + windowSeconds * 1000);

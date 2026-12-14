@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -106,7 +107,12 @@ func TestRestartAfterTheIntervalReadsAtOnce(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "state.json")
 	p := NewPoller([]Provider{&countingProvider{id: "opencode"}}, threeMinutes, cache, nil)
 	p.fetch(context.Background(), p.due(time.Now()))
+	// Make the saved read 10 minutes old. Save keeps a newer entry already on
+	// disk, so start from an empty cache.
 	p.sched["opencode"].LastAttempt = time.Now().Add(-10 * time.Minute)
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
 	p.save()
 
 	p2 := NewPoller([]Provider{&countingProvider{id: "opencode"}}, threeMinutes, cache, nil)
@@ -184,5 +190,96 @@ func TestUnconfiguredReadKeepsPreviousValues(t *testing.T) {
 	r := p.Snapshot().Reports[0]
 	if len(r.Limits) != 1 || !r.Stale() {
 		t.Errorf("report %+v", r)
+	}
+}
+
+func TestTwoProcessesShareReadsThroughTheCache(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "state.json")
+	app := &countingProvider{id: "claude"}
+	cli := &countingProvider{id: "claude"}
+	appPoller := NewPoller([]Provider{app}, threeMinutes, cache, nil)
+	cliPoller := NewPoller([]Provider{cli}, threeMinutes, cache, nil)
+
+	// The CLI reads first.
+	cliPoller.Collect(context.Background(), time.Minute, false)
+	if cli.count() != 1 {
+		t.Fatalf("cli read %d times", cli.count())
+	}
+	// The app picks that read up and does not read the service itself.
+	appPoller.mergeFromDisk()
+	if due := appPoller.due(time.Now()); len(due) != 0 {
+		t.Errorf("app would read again right after the CLI")
+	}
+	if len(appPoller.Snapshot().Reports) != 1 {
+		t.Errorf("app did not take over the CLI's report")
+	}
+	// A second CLI run within maxAge reads nothing new.
+	cliPoller.Collect(context.Background(), time.Minute, false)
+	if cli.count() != 1 {
+		t.Errorf("second CLI run read again")
+	}
+}
+
+func TestCollectRespectsBackoff(t *testing.T) {
+	waiting := &countingProvider{id: "claude", notBefore: time.Now().Add(10 * time.Minute)}
+	p := NewPoller([]Provider{waiting}, threeMinutes, "", nil)
+	p.Collect(context.Background(), time.Minute, false)
+	if waiting.count() != 0 {
+		t.Errorf("read %d times during back-off", waiting.count())
+	}
+	p.Collect(context.Background(), time.Minute, true)
+	if waiting.count() != 0 {
+		t.Errorf("cached-only mode read the service")
+	}
+}
+
+func TestLimitNextReset(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
+	week := Limit{Window: WindowWeekly, WindowSeconds: 7 * 86400, ResetsAt: at(-time.Hour)}
+	if got := week.NextReset(now); !got.Equal(now.Add(7*24*time.Hour - time.Hour)) {
+		t.Errorf("weekly rolled to %v", got)
+	}
+	month := Limit{Window: WindowMonthly, WindowSeconds: 31 * 86400, ResetsAt: at(-time.Hour)}
+	if got := month.NextReset(now); !got.Equal(now.Add(-time.Hour).AddDate(0, 1, 0)) {
+		t.Errorf("monthly rolled to %v", got)
+	}
+	five := Limit{Window: WindowFiveHour, WindowSeconds: 5 * 3600, ResetsAt: at(-time.Hour)}
+	if got := five.NextReset(now); !got.Equal(*five.ResetsAt) {
+		t.Errorf("5-hour moved to %v", got)
+	}
+}
+
+// slowProvider takes a while to read, like a real request.
+type slowProvider struct {
+	countingProvider
+}
+
+func (s *slowProvider) Fetch(ctx context.Context) Report {
+	time.Sleep(200 * time.Millisecond)
+	return s.countingProvider.Fetch(ctx)
+}
+
+func TestParallelRunsReadTheServiceOnce(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "state.json")
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		total int
+	)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pr := &slowProvider{countingProvider{id: "claude"}}
+			NewPoller([]Provider{pr}, threeMinutes, cache, nil).Collect(context.Background(), time.Minute, false)
+			mu.Lock()
+			total += pr.count()
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if total != 1 {
+		t.Errorf("4 parallel runs read the service %d times, want 1", total)
 	}
 }

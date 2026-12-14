@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -74,7 +75,7 @@ func NewPoller(providers []Provider, interval func() time.Duration, cachePath st
 	for _, pr := range providers {
 		p.sched[pr.ID()] = &schedule{Next: now}
 	}
-	p.load()
+	p.mergeFromDisk()
 	return p
 }
 
@@ -90,10 +91,18 @@ func DefaultCachePath() string {
 // Run reads providers as they fall due, until ctx ends.
 func (p *Poller) Run(ctx context.Context) {
 	for {
+		// Under the cache lock: take over newer reads by another process
+		// (the CLI), then read what is due. A CLI run waiting for the lock
+		// then finds these numbers and doesn't read the services again.
+		unlock := p.lockCache(ctx)
+		if unlock == nil {
+			return // ctx ended while waiting
+		}
+		p.mergeFromDisk()
 		if due := p.due(time.Now()); len(due) > 0 {
 			p.fetch(ctx, due)
-			continue
 		}
+		unlock()
 		p.emit()
 		timer := time.NewTimer(p.untilNext(time.Now()))
 		select {
@@ -107,9 +116,41 @@ func (p *Poller) Run(ctx context.Context) {
 	}
 }
 
+// Collect is a one-off read for the CLI. Under the cache lock it takes over
+// newer reads from the cache, then, unless cachedOnly, reads each provider
+// whose numbers are older than maxAge and that is not backing off. It saves
+// the cache for the app and the next CLI run, and returns the snapshot. If
+// the lock can't be had before ctx ends, it only reports the cache.
+func (p *Poller) Collect(ctx context.Context, maxAge time.Duration, cachedOnly bool) Snapshot {
+	unlock := p.lockCache(ctx)
+	if unlock != nil {
+		defer unlock()
+	}
+	p.mergeFromDisk()
+	if !cachedOnly && unlock != nil {
+		now := time.Now()
+		var due []Provider
+		p.mu.Lock()
+		for _, pr := range p.providers {
+			_, have := p.reports[pr.ID()]
+			old := now.Sub(p.sched[pr.ID()].LastAttempt) >= maxAge
+			if (!have || old) && !now.Before(notBefore(pr)) {
+				due = append(due, pr)
+			}
+		}
+		p.mu.Unlock()
+		if len(due) > 0 {
+			p.fetch(ctx, due)
+		}
+	}
+	return p.Snapshot()
+}
+
 // Refresh reads now every provider that may be read: not backing off and
 // not read in the last ManualGap. It returns the ids it skipped.
 func (p *Poller) Refresh() []string {
+	// The CLI may have read a provider since this poller last looked.
+	p.mergeFromDisk()
 	now := time.Now()
 	var skipped []string
 	p.mu.Lock()
@@ -259,28 +300,51 @@ func (p *Poller) emit() {
 	}
 }
 
-func (p *Poller) load() {
+// readCache reads the cache file; nil when there is none.
+func (p *Poller) readCache() *cacheFile {
 	if p.cachePath == "" {
-		return
+		return nil
 	}
 	raw, err := os.ReadFile(p.cachePath)
 	if err != nil {
-		return
+		return nil
 	}
 	var c cacheFile
 	if json.Unmarshal(raw, &c) != nil || c.Version != 1 {
+		return nil
+	}
+	return &c
+}
+
+// newerOnDisk says whether the cache entry is from a later read than the
+// one this poller has for the provider.
+func newerOnDisk(e cacheEntry, mine *schedule) bool {
+	return e.Schedule.LastAttempt.After(mine.LastAttempt)
+}
+
+// mergeFromDisk takes over every provider entry in the cache file that is
+// newer than this poller's own: another process (the app, or the CLI) read
+// that provider more recently. Its report, schedule and back-off then count
+// here too, so the two processes don't both read a service.
+func (p *Poller) mergeFromDisk() {
+	c := p.readCache()
+	if c == nil {
 		return
 	}
 	now := time.Now()
 	for _, pr := range p.providers {
 		e, ok := c.Providers[pr.ID()]
-		if !ok {
+		p.mu.Lock()
+		s := p.sched[pr.ID()]
+		newer := ok && newerOnDisk(e, s)
+		p.mu.Unlock()
+		if !newer {
 			continue
 		}
 		if st, ok := pr.(Stateful); ok && len(e.State) > 0 {
 			st.LoadState(e.State)
 		}
-		s := p.sched[pr.ID()]
+		p.mu.Lock()
 		s.LastAttempt = e.Schedule.LastAttempt
 		// Never later than the interval allows (it may have been shortened),
 		// never earlier than the back-off.
@@ -294,6 +358,7 @@ func (p *Poller) load() {
 			r.NextAt = s.Next
 			p.reports[pr.ID()] = r
 		}
+		p.mu.Unlock()
 	}
 }
 
@@ -301,9 +366,17 @@ func (p *Poller) save() {
 	if p.cachePath == "" {
 		return
 	}
+	disk := p.readCache()
 	p.mu.Lock()
 	c := cacheFile{Version: 1, Providers: map[string]cacheEntry{}}
 	for _, pr := range p.providers {
+		// Another process read this provider more recently: keep its entry.
+		if disk != nil {
+			if e, ok := disk.Providers[pr.ID()]; ok && newerOnDisk(e, p.sched[pr.ID()]) {
+				c.Providers[pr.ID()] = e
+				continue
+			}
+		}
 		e := cacheEntry{Schedule: *p.sched[pr.ID()]}
 		if r, ok := p.reports[pr.ID()]; ok {
 			e.Report = &r
@@ -321,8 +394,47 @@ func (p *Poller) save() {
 	if err := os.MkdirAll(filepath.Dir(p.cachePath), 0o700); err != nil {
 		return
 	}
-	tmp := p.cachePath + ".tmp"
-	if os.WriteFile(tmp, raw, 0o600) == nil {
-		_ = os.Rename(tmp, p.cachePath)
+	// A temp file of its own, renamed into place: a reader never sees half a
+	// file, even if a process without the lock is saving too.
+	f, err := os.CreateTemp(filepath.Dir(p.cachePath), "state-*.json")
+	if err != nil {
+		return
+	}
+	_, werr := f.Write(raw)
+	cerr := f.Close()
+	if werr != nil || cerr != nil || os.Rename(f.Name(), p.cachePath) != nil {
+		_ = os.Remove(f.Name())
+	}
+}
+
+// lockCache takes the exclusive lock on the cache file, which the app and
+// CLI runs hold while they merge, read the services and save. It waits
+// until ctx ends and then returns nil. Without a cache, or when the lock
+// file can't be opened, it returns a no-op unlock and carries on unlocked.
+func (p *Poller) lockCache(ctx context.Context) (unlock func()) {
+	noop := func() {}
+	if p.cachePath == "" {
+		return noop
+	}
+	if os.MkdirAll(filepath.Dir(p.cachePath), 0o700) != nil {
+		return noop
+	}
+	f, err := os.OpenFile(p.cachePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return noop
+	}
+	for {
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }

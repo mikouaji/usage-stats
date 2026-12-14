@@ -8,7 +8,7 @@ const props = defineProps<{ limit: Limit; now: number; stale?: boolean; dates: D
 const used = computed(() => props.limit.percent);
 const levelClass = computed(() => (props.limit.level && props.limit.level !== "normal" ? `is-${props.limit.level}` : ""));
 
-const resetsAt = computed(() => nextReset(props.limit.resetsAt, props.limit.windowSeconds, props.now));
+const resetsAt = computed(() => nextReset(props.limit.resetsAt, props.limit.window, props.limit.windowSeconds, props.now));
 const resetPassed = computed(() => !!resetsAt.value && new Date(resetsAt.value).getTime() <= props.now);
 
 // Share of the window that has passed, for the pace tick.

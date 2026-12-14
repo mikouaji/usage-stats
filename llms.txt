@@ -1,0 +1,93 @@
+# Usage Stats
+
+> A Linux tray app and CLI that reports Claude Code and OpenCode subscription usage: the 5-hour, weekly, per-model and monthly limits with their reset times, Claude limit resets, and the OpenCode Zen balance. Agents should use `usage-stats status --json` to check how much quota is left before starting heavy work.
+
+## For agents: checking usage
+
+Run `usage-stats status --json`. It prints one JSON document and exits; it does not open a window.
+
+- Exit code 0: numbers printed. 1: no numbers for any service (not signed in, or nothing cached with `--cached`). 2: bad arguments.
+- Parallel calls are safe: runs (and the tray app) take turns on the cache, and a run that waited uses the numbers the other one just read.
+- It is cheap to call often. Numbers younger than `--max-age` (default: the app's refresh interval, 3 minutes; minimum 1 minute) come from a cache shared with the tray app, and a service that is backing off after a rate limit is never contacted. Do not loop faster than once a minute; it would only return the same numbers.
+- `--cached` never contacts the services.
+- `usage-stats status` without `--json` prints the same as aligned text for people.
+
+JSON shape (`schema` 1):
+
+```json
+{
+  "schema": 1,
+  "generatedAt": "2030-01-07T10:00:00Z",
+  "providers": [
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "plan": "Pro",
+      "status": "ok",
+      "stale": false,
+      "asOf": "2030-01-07T09:58:00Z",
+      "nextReadAt": "2030-01-07T10:01:00Z",
+      "limits": [
+        {
+          "id": "session",
+          "label": "5-hour",
+          "window": "five_hour",
+          "percentUsed": 41.2,
+          "level": "normal",
+          "resetsAt": "2030-01-07T13:00:00Z",
+          "resetsInSeconds": 10800
+        }
+      ],
+      "limitResets": { "available": 0, "firstExpiry": null }
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "plan": "Go",
+      "status": "ok",
+      "stale": false,
+      "asOf": "2030-01-07T09:58:00Z",
+      "nextReadAt": "2030-01-07T10:01:00Z",
+      "limits": [
+        { "id": "rolling", "label": "5-hour", "window": "five_hour", "percentUsed": 0, "level": "normal", "resetsAt": null, "resetsInSeconds": null, "note": "not started" }
+      ],
+      "balances": [{ "label": "Zen", "amount": 12.4, "currency": "USD" }]
+    }
+  ]
+}
+```
+
+Field meanings. Fields marked "optional" are left out of the JSON when empty, so check for them before use:
+
+- `providers[].id`: `claude` or `opencode`. A provider is missing when it has never been read.
+- `plan`, `message` (optional): the plan name, and why the last read failed or what setup is missing.
+- `status`: `ok`; `error` (the last read failed, see `message`); `unconfigured` (the CLI for that service is not signed in).
+- `stale`: true when the last read failed and `limits` are the previous numbers, read at `asOf`. Treat them as a lower bound on usage.
+- `limits[].window`: `five_hour`, `weekly` or `monthly`. Claude may report several weekly limits, one for all models and one per model (`label` is the model name, for example `Fable`).
+- `limits[].percentUsed`: 0 to 100 of that window's allowance; `null` when unknown.
+- `limits[].level`: `warning` from 75%, `critical` from 90% (Claude's own thresholds when it sends them).
+- `limits[].resetsAt` / `resetsInSeconds`: when the window refills. `null` when the window has not started (OpenCode's 5-hour window starts with the next request; see the optional `note`). For stale numbers, a weekly or monthly reset that has passed is moved to the next one; a 5-hour window that has reset since keeps its past `resetsAt` with `resetsInSeconds: 0`, which means its `percentUsed` is out of date and the window is open again.
+- `limitResets` (optional, Claude only, and only when the account can get resets): `available` is how many manual limit resets can be used now, `firstExpiry` the soonest expiry.
+- `balances` (optional): prepaid balances, here the OpenCode Zen balance in USD.
+- All times are UTC, RFC 3339.
+
+Suggested use: before a long task, check `limits` with `window` `five_hour` and `weekly` for the provider you run on. If `percentUsed` is high, tell the user, and mention `resetsInSeconds` in human terms.
+
+## Requirements
+
+- Linux, with GTK 4 and WebKitGTK 6 installed (the CLI is the same binary as the tray app). The CLI needs no display or desktop session, so it works over SSH and in headless agent sandboxes that can read the user's home directory.
+- `sqlite3` on the `PATH`, for OpenCode.
+- The signed-in CLIs on the same machine and user: Claude Code (`claude auth login`, with a Claude subscription) and/or OpenCode (`opencode auth login`, OpenCode Console). It reads their stored sign-ins and never refreshes or copies them.
+- The tray app additionally needs KDE Plasma 6.
+
+## Docs
+
+- [README](https://github.com/mikouaji/usage-stats/blob/main/README.md): install, the tray app, settings, rate limits, building
+- [Claude usage endpoint notes](https://github.com/mikouaji/usage-stats/blob/main/docs/research/claude-usage.md): where the Claude numbers come from
+- [OpenCode usage endpoint notes](https://github.com/mikouaji/usage-stats/blob/main/docs/research/opencode-usage.md): where the OpenCode numbers come from
+- [Releases](https://github.com/mikouaji/usage-stats/releases): Linux amd64 and arm64 binaries
+
+## Optional
+
+- [CLI source](https://github.com/mikouaji/usage-stats/blob/main/cli.go): the JSON shape and the text output
+- [Licence (0BSD)](https://github.com/mikouaji/usage-stats/blob/main/LICENSE)

@@ -68,8 +68,8 @@ tasks:
       - CGO_ENABLED=0 GOARCH=arm64 go build -tags production,purego -trimpath -buildvcs=false -ldflags="-w -s" -o dist/arm64/usage-stats .
       - for: [amd64, arm64]
         cmd: |
-          cp build/appicon.png LICENSE README.md dist/{{.ITEM}}/
-          tar -C dist/{{.ITEM}} -czf dist/usage-stats-{{.VERSION}}-linux-{{.ITEM}}.tar.gz usage-stats appicon.png LICENSE README.md
+          cp build/appicon.png LICENSE README.md llms.txt dist/{{.ITEM}}/
+          tar -C dist/{{.ITEM}} -czf dist/usage-stats-{{.VERSION}}-linux-{{.ITEM}}.tar.gz usage-stats appicon.png LICENSE README.md llms.txt
       - cd dist && sha256sum *.tar.gz > SHA256SUMS
 
   # ---- Steps of build ----

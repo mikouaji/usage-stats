@@ -288,11 +288,13 @@ function resetText(iso, style) {
   if (style === "iso") return full;
   return new Date(iso).toDateString() === new Date(NOW).toDateString() ? full.slice(11) : full.slice(5);
 }
-// A weekly or monthly window that has reset rolls on to its next reset.
+// A weekly or monthly window that has reset rolls on to its next reset
+// (same rule as nextReset in frontend/src/lib/format.ts).
 function nextReset(iso, win) {
+  const window = win === H5 ? "five_hour" : win === MO ? "monthly" : "weekly";
   const d = new Date(iso);
-  if (d.getTime() > NOW || win < 86400) return iso;
-  while (d.getTime() <= NOW) win > 20 * 86400 ? d.setMonth(d.getMonth() + 1) : d.setTime(d.getTime() + win * 1000);
+  if (d.getTime() > NOW || window === "five_hour") return iso;
+  while (d.getTime() <= NOW) window === "monthly" ? d.setMonth(d.getMonth() + 1) : d.setTime(d.getTime() + win * 1000);
   return d.toISOString();
 }
 const level = (p) => (p >= 90 ? "is-critical" : p >= 75 ? "is-warning" : "");
