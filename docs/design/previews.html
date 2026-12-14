@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Usage Stats: pick a look</title>
+<!-- The app's own widget styles: what you see here is what the app renders. -->
+<link rel="stylesheet" href="../../frontend/src/theme.css" />
+<style>
+  :root {
+    --page: #2a2d34;
+    --panel: #23262c;
+    --line: #3a3e47;
+    --ink: #eceae5;
+    --dim: #9da0a8;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--ink);
+    font: 14px/1.5 "Red Hat Text", "Inter", sans-serif;
+  }
+  .top {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 24px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  .top h1 {
+    margin: 0;
+    font: 600 17px/1.2 "Red Hat Display", sans-serif;
+  }
+  .pick {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pick code {
+    padding: 5px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--page);
+    font: 13px/1.3 "Hack", monospace;
+    white-space: nowrap;
+  }
+  button.copy {
+    padding: 5px 12px;
+    border: 1px solid var(--ink);
+    border-radius: 6px;
+    background: var(--ink);
+    color: var(--panel);
+    font: 600 13px/1.3 "Red Hat Text", sans-serif;
+    cursor: pointer;
+  }
+
+  .workbench {
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    min-height: calc(100vh - 54px);
+  }
+  aside {
+    padding: 20px 24px 40px;
+    border-right: 1px solid var(--line);
+    background: var(--panel);
+  }
+  aside h2 {
+    margin: 22px 0 8px;
+    font: 600 13px/1.2 "Red Hat Display", sans-serif;
+    color: var(--dim);
+  }
+  aside h2:first-child { margin-top: 0; }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .chip:hover { border-color: var(--dim); }
+  .chip[aria-pressed="true"] {
+    border-color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--ink);
+  }
+  .chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .swatch {
+    display: inline-flex;
+    border-radius: 3px;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.12);
+  }
+  .swatch i { width: 9px; height: 14px; }
+  .presets .chip { width: 100%; justify-content: space-between; }
+  .presets .chip small { color: var(--dim); font-size: 11.5px; }
+  .presets { display: grid; gap: 6px; }
+  .width {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--dim);
+    font-size: 13px;
+  }
+  .width input { flex: 1; accent-color: var(--ink); }
+
+  main { padding: 28px 32px 60px; }
+  .stage {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 28px;
+  }
+  figure { margin: 0; }
+  figcaption {
+    margin-bottom: 8px;
+    color: var(--dim);
+    font-size: 12.5px;
+  }
+  /* In the app the widget fills its window; here it sizes to its content. */
+  .stage .us, .grid .us { height: auto; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+
+  section.compare { margin-top: 44px; }
+  section.compare h2 {
+    margin: 0 0 4px;
+    font: 600 15px/1.3 "Red Hat Display", sans-serif;
+  }
+  section.compare p { margin: 0 0 16px; color: var(--dim); font-size: 13px; max-width: 70ch; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 22px;
+    align-items: start;
+  }
+  .grid figure { cursor: pointer; }
+  .grid figure:hover figcaption { color: var(--ink); }
+
+  @media (max-width: 860px) {
+    .workbench { grid-template-columns: 1fr; }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+  <header class="top">
+    <h1>Usage Stats: pick a look</h1>
+    <div class="pick">
+      <code id="pick"></code>
+      <button class="copy" id="copy" type="button">Copy</button>
+    </div>
+  </header>
+
+  <div class="workbench">
+    <aside>
+      <h2>Starting points</h2>
+      <div class="presets" id="presets"></div>
+      <h2>Colours</h2>
+      <div class="chips" id="palettes"></div>
+      <h2>Font</h2>
+      <div class="chips" id="fonts"></div>
+      <h2>Rows</h2>
+      <div class="chips" id="layouts"></div>
+      <h2>Reset times</h2>
+      <div class="chips" id="dates"></div>
+      <h2>Sample data</h2>
+      <label class="width"><input id="rateLimited" type="checkbox" style="flex: none" /> Claude rate limited (previous numbers)</label>
+      <h2>Window width</h2>
+      <label class="width"><input id="width" type="range" min="240" max="480" step="10" value="360" /> <span id="widthOut">360 px</span></label>
+    </aside>
+
+    <main>
+      <div class="stage">
+        <figure><figcaption>Full view</figcaption><div id="normal"></div></figure>
+        <figure><figcaption>Compact</figcaption><div id="compact"></div></figure>
+        <figure><figcaption>Settings</figcaption><div id="settings"></div></figure>
+      </div>
+
+      <section class="compare">
+        <h2>Every colour scheme with your font and rows</h2>
+        <p>Click one to use it.</p>
+        <div class="grid" id="byPalette"></div>
+      </section>
+      <section class="compare">
+        <h2>Every font with your colours and rows</h2>
+        <p>Click one to use it.</p>
+        <div class="grid" id="byFont"></div>
+      </section>
+      <section class="compare">
+        <h2>Every row style with your colours and font</h2>
+        <p>Row puts everything on one line. Stack puts the bar under the numbers. Strip writes the label and percent on a tall bar.</p>
+        <div class="grid" id="byLayout"></div>
+      </section>
+    </main>
+  </div>
+
+<script>
+const PALETTES = {
+  ink:    { name: "Ink",    sw: ["#1c2230", "#ece7dc", "#8cc5b0", "#e9b65c", "#ee7e6e"] },
+  breeze: { name: "Breeze", sw: ["#202326", "#fcfcfc", "#3daee9", "#f67400", "#da4453"] },
+  breezemoss: { name: "Breeze Moss", sw: ["#202326", "#fcfcfc", "#a9d37a", "#f67400", "#da4453"] },
+  moss:   { name: "Moss",   sw: ["#171d19", "#e3eadb", "#a9d37a", "#e5c25a", "#e57a5c"] },
+  plum:   { name: "Plum",   sw: ["#211a28", "#f2eaf3", "#c3a6f2", "#f0c878", "#f27d93"] },
+  ember:  { name: "Ember",  sw: ["#1e1916", "#f4e9dd", "#e8a05c", "#f4d35e", "#ff6b5b"] },
+  mono:   { name: "Mono",   sw: ["#24272e", "#f1f1ee", "#f1f1ee", "#f5c451", "#ff7a6b"] },
+};
+const FONTS = {
+  redhat: { name: "Red Hat", family: "Red Hat Text" },
+  inter: { name: "Inter", family: "Inter" },
+  noto: { name: "Noto Sans", family: "Noto Sans" },
+  cantarell: { name: "Cantarell", family: "Cantarell" },
+  adwaita: { name: "Adwaita Sans", family: "Adwaita Sans" },
+  acumin: { name: "Acumin Pro", family: "Acumin Pro" },
+  comfortaa: { name: "Comfortaa", family: "Comfortaa" },
+  robotomono: { name: "RobotoMono Nerd", family: "RobotoMono Nerd Font" },
+  hack: { name: "Hack", family: "Hack" },
+};
+const LAYOUTS = { row: "Row", stack: "Stack", strip: "Strip" };
+const DATES = { short: "15:13, 12-21 09:44", iso: "2026-12-21 09:44", relative: "3h 29m" };
+const DATE_NAMES = { short: "Short", iso: "Full date", relative: "Time left" };
+const PRESETS = [
+  { name: "Yours", note: "in the app now", palette: "breezemoss", font: "noto", layout: "row", dates: "relative" },
+  { name: "Ink", note: "first version", palette: "ink", font: "redhat", layout: "row", dates: "short" },
+  { name: "Plasma", note: "matches Breeze Dark", palette: "breeze", font: "noto", layout: "row", dates: "short" },
+  { name: "Terminal", note: "your terminal font", palette: "mono", font: "robotomono", layout: "stack", dates: "relative" },
+  { name: "Field", note: "tall bars", palette: "moss", font: "inter", layout: "strip", dates: "short" },
+  { name: "Night", note: "full dates", palette: "plum", font: "acumin", layout: "stack", dates: "iso" },
+  { name: "Lamp", note: "warm", palette: "ember", font: "cantarell", layout: "strip", dates: "relative" },
+];
+
+const saved = JSON.parse(localStorage.getItem("usage-stats-look") || "null");
+const state = Object.assign({ palette: "breezemoss", font: "noto", layout: "row", dates: "relative", width: 360 }, saved);
+if (location.hash === "#ratelimited") state.rateLimited = true; // for screenshots
+
+// ---- Sample data, same as the app's USAGE_STATS_FAKE modes ----
+const NOW = Date.now();
+const at = (h) => new Date(Math.floor((NOW + h * 3600e3) / 60000) * 60000).toISOString();
+const ago = (m) => new Date(NOW - m * 60000).toISOString();
+const H5 = 5 * 3600, WK = 7 * 86400, MO = 31 * 86400;
+function data(rateLimited) {
+  const claude = rateLimited
+    ? { name: "Claude Code", short: "Claude", note: "no resets", stale: ago(20),
+        message: `Rate limited by Anthropic. Next try at ${absolute(at(4 / 60)).slice(11)}.`,
+        limits: [
+          { label: "5-hour", pct: 81, at: at(-5 / 60), win: H5 },
+          { label: "Weekly", pct: 6, at: at(-1), win: WK } ] }
+    : { name: "Claude Code", short: "Claude", note: "no resets", limits: [
+          { label: "5-hour", pct: 33, at: at(3.48), win: H5 },
+          { label: "Weekly", pct: 6, at: at(166), win: WK },
+          { label: "Fable", pct: 78, at: at(166), win: WK } ] };
+  const opencode = { name: "OpenCode", short: "OpenCode", note: "Zen $12.40, Go", limits: [
+      { label: "5-hour", pct: 12, at: at(4), win: H5 },
+      { label: "Weekly", pct: 0, at: at(157), win: WK },
+      { label: "Monthly", pct: 93, at: at(465), win: MO } ] };
+  return [claude, opencode];
+}
+
+// ---- Same formatting as frontend/src/lib/format.ts ----
+const pad = (n) => String(n).padStart(2, "0");
+function absolute(iso) {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function until(iso) {
+  const mins = Math.floor((new Date(iso) - NOW) / 60000);
+  const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60), m = mins % 60;
+  if (d > 0) return h ? `${d}d ${h}h` : `${d}d`;
+  if (h > 0) return m ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
+}
+function resetText(iso, style) {
+  if (style === "relative") return until(iso);
+  const full = absolute(iso);
+  if (style === "iso") return full;
+  return new Date(iso).toDateString() === new Date(NOW).toDateString() ? full.slice(11) : full.slice(5);
+}
+// A weekly or monthly window that has reset rolls on to its next reset.
+function nextReset(iso, win) {
+  const d = new Date(iso);
+  if (d.getTime() > NOW || win < 86400) return iso;
+  while (d.getTime() <= NOW) win > 20 * 86400 ? d.setMonth(d.getMonth() + 1) : d.setTime(d.getTime() + win * 1000);
+  return d.toISOString();
+}
+const level = (p) => (p >= 90 ? "is-critical" : p >= 75 ? "is-warning" : "");
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+// ---- Same markup as the Vue components ----
+function limitRow(l, dates, stale, label) {
+  const resets = nextReset(l.at, l.win);
+  const passed = new Date(resets).getTime() <= NOW;
+  const elapsed = Math.min(1, Math.max(0, 1 - (new Date(resets) - NOW) / 1000 / l.win));
+  return `<div class="us-limit ${level(l.pct)} ${stale ? "is-stale" : ""}">
+    <span class="us-label">${esc(label ?? l.label)}</span>
+    <div class="us-meter">${l.pct > 0 ? `<div class="us-fill" style="width:${l.pct}%"></div>` : ""}${passed ? "" : `<div class="us-tick" style="left:${elapsed * 100}%"></div>`}</div>
+    <span class="us-pct">${l.pct}%</span>
+    <time class="us-date" title="Resets ${absolute(resets)}">${passed ? absolute(resets).slice(11) : resetText(resets, dates)}</time>
+  </div>`;
+}
+const ICONS = {
+  refresh: '<path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" />',
+  compact: '<path d="M3 6h10M3 10h10" />',
+  expand: '<path d="M3 4h10M3 8h10M3 12h10" />',
+  settings: '<path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6" /><circle cx="10" cy="4.5" r="1.5" /><circle cx="6" cy="11.5" r="1.5" />',
+  hide: '<path d="M4 4l8 8M12 4l-8 8" />',
+};
+const tool = (name, pressed) => `<button type="button" ${pressed ? 'aria-pressed="true"' : ""}><svg viewBox="0 0 16 16">${ICONS[name]}</svg></button>`;
+const updated = absolute(at(0)).slice(11), next = absolute(at(3 / 60)).slice(11);
+const bar = (pressed) => `<header class="us-bar"><span class="us-status">Updated ${updated}, next ${next}</span>
+  <nav class="us-tools">${tool("refresh")}${tool("compact")}${tool("settings", pressed)}${tool("hide")}</nav></header>`;
+
+function shell(o, inner, extraClass = "") {
+  return `<div class="us ${extraClass}" data-palette="${o.palette}" data-font="${o.font}" data-layout="${o.layout}" style="width:${o.width}px">${inner}</div>`;
+}
+function normal(o) {
+  const body = data(o.rateLimited).map((p) => {
+    const note = [p.note, p.stale ? `as of ${absolute(p.stale).slice(11)}` : ""].filter(Boolean).join(", ");
+    return `<section class="us-provider">
+      <header class="us-provider-head"><button class="us-name" type="button">${p.name}</button><span class="us-plan">${note}</span></header>
+      ${p.message ? `<p class="us-message is-error">${esc(p.message)}</p>` : ""}
+      <div class="us-limits">${p.limits.map((l) => limitRow(l, o.dates, !!p.stale)).join("")}</div>
+    </section>`;
+  }).join("");
+  return shell(o, bar(false) + `<div class="us-body"><div><div class="us-sheet">${body}</div></div></div>`);
+}
+function compact(o) {
+  const rows = data(o.rateLimited).map((p) => limitRow(p.limits[0], o.dates, !!p.stale, p.short)).join("");
+  return shell({ ...o, width: 300 },
+    `<nav class="us-tools">${tool("expand")}${tool("hide")}</nav><div class="us-body"><div><div class="us-limits">${rows}</div></div></div>`, "us-compact");
+}
+function settings(o) {
+  const sw = (on) => `<input class="us-switch" type="checkbox" ${on ? "checked" : ""} />`;
+  return shell(o, bar(true) + `<div class="us-body"><form class="us-settings" onsubmit="return false">
+    <h2>Settings</h2>
+    <label class="us-field"><span>Refresh every</span><span class="us-number"><input type="number" value="3" /> min</span></label>
+    <label class="us-field"><span>Compact</span>${sw(false)}</label>
+    <label class="us-field"><span>Always on top</span>${sw(true)}</label>
+    <label class="us-field"><span>All desktops<small>Off keeps it on the desktop where you open it</small></span>${sw(true)}</label>
+    <div class="us-actions"><button class="us-primary" type="button">Save</button><button type="button">Cancel</button></div>
+    <button class="us-quit" type="button">Quit Usage Stats</button>
+  </form></div>`);
+}
+
+// ---- Controls ----
+function chips(el, items, key, label) {
+  el.innerHTML = Object.entries(items).map(([id, v]) =>
+    `<button class="chip" type="button" data-key="${key}" data-value="${id}">${label(id, v)}</button>`).join("");
+}
+chips(document.getElementById("palettes"), PALETTES, "palette",
+  (id, p) => `<span class="swatch">${p.sw.map((c) => `<i style="background:${c}"></i>`).join("")}</span>${p.name}`);
+chips(document.getElementById("fonts"), FONTS, "font", (id, f) => `<span style="font-family:'${f.family}'">${f.name}</span>`);
+chips(document.getElementById("layouts"), LAYOUTS, "layout", (id, n) => n);
+chips(document.getElementById("dates"), DATES, "dates", (id, ex) => `${DATE_NAMES[id]} <small style="color:var(--dim)">${ex}</small>`);
+document.getElementById("presets").innerHTML = PRESETS.map((p, i) =>
+  `<button class="chip" type="button" data-preset="${i}"><span>${p.name}</span><small>${p.note}</small></button>`).join("");
+
+document.addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-key]");
+  const preset = e.target.closest("[data-preset]");
+  const fig = e.target.closest("figure[data-set]");
+  if (chip) state[chip.dataset.key] = chip.dataset.value;
+  else if (preset) Object.assign(state, PRESETS[preset.dataset.preset]);
+  else if (fig) Object.assign(state, JSON.parse(fig.dataset.set));
+  else return;
+  render();
+});
+const rateLimited = document.getElementById("rateLimited");
+rateLimited.checked = !!state.rateLimited;
+rateLimited.addEventListener("change", () => { state.rateLimited = rateLimited.checked; render(); });
+const width = document.getElementById("width");
+width.value = state.width;
+width.addEventListener("input", () => { state.width = Number(width.value); render(); });
+document.getElementById("copy").addEventListener("click", async () => {
+  const text = document.getElementById("pick").textContent;
+  try { await navigator.clipboard.writeText(text); } catch { /* file:// may block it */ }
+  const b = document.getElementById("copy");
+  b.textContent = "Copied";
+  setTimeout(() => (b.textContent = "Copy"), 1200);
+});
+
+function grid(id, entries, caption) {
+  document.getElementById(id).innerHTML = entries.map(([set, title]) =>
+    `<figure data-set='${JSON.stringify(set)}'><figcaption>${title}</figcaption>${normal({ ...state, ...set, width: 320 })}</figure>`).join("");
+}
+
+function render() {
+  const { palette, font, layout, dates } = state;
+  localStorage.setItem("usage-stats-look", JSON.stringify(state));
+  document.getElementById("pick").textContent = `palette=${palette} font=${font} layout=${layout} dates=${dates}`;
+  document.getElementById("widthOut").textContent = `${state.width} px`;
+  document.querySelectorAll("[data-key]").forEach((c) => c.setAttribute("aria-pressed", state[c.dataset.key] === c.dataset.value));
+  document.querySelectorAll("[data-preset]").forEach((c) => {
+    const p = PRESETS[c.dataset.preset];
+    c.setAttribute("aria-pressed", ["palette", "font", "layout", "dates"].every((k) => p[k] === state[k]));
+  });
+  document.getElementById("normal").innerHTML = normal(state);
+  document.getElementById("compact").innerHTML = compact(state);
+  document.getElementById("settings").innerHTML = settings(state);
+  grid("byPalette", Object.entries(PALETTES).map(([id, p]) => [{ palette: id }, p.name]));
+  grid("byFont", Object.entries(FONTS).map(([id, f]) => [{ font: id }, f.name]));
+  grid("byLayout", Object.entries(LAYOUTS).map(([id, n]) => [{ layout: id }, n]));
+}
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,680 @@
+/*
+ * Widget styles, shared by the app and docs/design/previews.html.
+ * Appearance is set with data attributes on .us:
+ *   data-palette  ink | breeze | breezemoss | moss | plum | ember | mono
+ *   data-font     redhat | inter | noto | cantarell | adwaita | acumin | comfortaa | robotomono | hack
+ *   data-layout   row | stack | strip
+ */
+
+/* ---------- Palettes ---------- */
+
+.us,
+.us[data-palette="ink"] {
+  --bg: #1c2230;
+  --track: #283044;
+  --edge: #323b52;
+  --text: #ece7dc;
+  --muted: #8d93a5;
+  --ok: #8cc5b0;
+  --warn: #e9b65c;
+  --crit: #ee7e6e;
+}
+.us[data-palette="breeze"] {
+  --bg: #202326;
+  --track: #31363b;
+  --edge: #3b4045;
+  --text: #fcfcfc;
+  --muted: #a1a9b1;
+  --ok: #3daee9;
+  --warn: #f67400;
+  --crit: #da4453;
+}
+/* Breeze, with the Moss green in place of the blue. */
+.us[data-palette="breezemoss"] {
+  --bg: #202326;
+  --track: #31363b;
+  --edge: #3b4045;
+  --text: #fcfcfc;
+  --muted: #a1a9b1;
+  --ok: #a9d37a;
+  --warn: #f67400;
+  --crit: #da4453;
+}
+.us[data-palette="moss"] {
+  --bg: #171d19;
+  --track: #26302a;
+  --edge: #2f3a33;
+  --text: #e3eadb;
+  --muted: #8e9c90;
+  --ok: #a9d37a;
+  --warn: #e5c25a;
+  --crit: #e57a5c;
+}
+.us[data-palette="plum"] {
+  --bg: #211a28;
+  --track: #32293c;
+  --edge: #3c3247;
+  --text: #f2eaf3;
+  --muted: #a495ae;
+  --ok: #c3a6f2;
+  --warn: #f0c878;
+  --crit: #f27d93;
+}
+.us[data-palette="ember"] {
+  --bg: #1e1916;
+  --track: #2f2722;
+  --edge: #3a302a;
+  --text: #f4e9dd;
+  --muted: #a79787;
+  --ok: #e8a05c;
+  --warn: #f4d35e;
+  --crit: #ff6b5b;
+}
+.us[data-palette="mono"] {
+  --bg: #24272e;
+  --track: #353943;
+  --edge: #3d424d;
+  --text: #f1f1ee;
+  --muted: #9a9ea8;
+  --ok: #f1f1ee;
+  --warn: #f5c451;
+  --crit: #ff7a6b;
+}
+
+/* ---------- Fonts (all installed locally) ---------- */
+
+.us,
+.us[data-font="redhat"] {
+  --font-text: "Red Hat Text", sans-serif;
+  --font-num: "Red Hat Display", sans-serif;
+  --num-weight: 600;
+}
+.us[data-font="inter"] {
+  --font-text: "Inter", sans-serif;
+  --font-num: "Inter Display", "Inter", sans-serif;
+  --num-weight: 600;
+}
+.us[data-font="noto"] {
+  --font-text: "Noto Sans", sans-serif;
+  --font-num: "Noto Sans", sans-serif;
+  --num-weight: 600;
+}
+.us[data-font="cantarell"] {
+  --font-text: "Cantarell", sans-serif;
+  --font-num: "Cantarell", sans-serif;
+  --num-weight: 700;
+}
+.us[data-font="adwaita"] {
+  --font-text: "Adwaita Sans", sans-serif;
+  --font-num: "Adwaita Sans", sans-serif;
+  --num-weight: 600;
+}
+.us[data-font="acumin"] {
+  --font-text: "Acumin Pro", sans-serif;
+  --font-num: "Acumin Pro", sans-serif;
+  --num-weight: 600;
+}
+.us[data-font="comfortaa"] {
+  --font-text: "Comfortaa", sans-serif;
+  --font-num: "Comfortaa", sans-serif;
+  --num-weight: 700;
+}
+.us[data-font="robotomono"] {
+  --font-text: "RobotoMono Nerd Font", monospace;
+  --font-num: "RobotoMono Nerd Font", monospace;
+  --num-weight: 600;
+}
+.us[data-font="hack"] {
+  --font-text: "Hack", monospace;
+  --font-num: "Hack", monospace;
+  --num-weight: 700;
+}
+
+/* ---------- Frame ---------- */
+
+.us {
+  /* Columns: label, bar, percent, reset time. The label column is as wide as
+     the longest label, so every bar starts and ends in the same place. */
+  --us-cols: max-content minmax(36px, 1fr) max-content max-content;
+  --pad: 12px;
+  --size: 12.5px;
+  --size-small: 11px;
+  --size-num: 13.5px;
+  --size-name: 13px;
+
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border: 1px solid var(--edge);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-text);
+  font-size: var(--size);
+  line-height: 1.35;
+  container-type: inline-size;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+.us *,
+.us *::before,
+.us *::after {
+  box-sizing: border-box;
+}
+.us button,
+.us input {
+  font: inherit;
+  color: inherit;
+}
+.us button {
+  cursor: pointer;
+}
+.us :focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+.us-bar {
+  --wails-draggable: drag;
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  align-items: center;
+  height: 28px;
+  padding: 0 4px 0 var(--pad);
+  border-bottom: 1px solid var(--edge);
+}
+.us-status {
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.us-tools {
+  --wails-draggable: no-drag;
+  display: flex;
+  flex: none;
+}
+.us-tools button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+}
+.us-tools button:hover,
+.us-tools button[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--track);
+}
+.us-tools svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.us-spinning svg {
+  animation: us-spin 900ms linear infinite;
+}
+@keyframes us-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.us-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+/* ---------- Provider ---------- */
+
+/* Both providers share one grid, so their bars line up. */
+.us-sheet {
+  display: grid;
+  grid-template-columns: var(--us-cols);
+  column-gap: 8px;
+}
+.us-provider {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-content: start;
+  padding: 9px var(--pad) 10px;
+}
+.us-provider-head,
+.us-message {
+  grid-column: 1 / -1;
+}
+.us-provider + .us-provider {
+  border-top: 1px solid var(--edge);
+}
+.us-provider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.us .us-name {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: var(--font-num);
+  font-size: var(--size-name);
+  font-weight: var(--num-weight);
+}
+button.us-name:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+.us-plan {
+  color: var(--muted);
+  font-size: var(--size-small);
+  text-align: right;
+}
+.us-plan.is-some {
+  color: var(--ok);
+}
+.us-message {
+  margin: -2px 0 6px;
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+.us-message.is-error {
+  color: var(--crit);
+}
+
+/* ---------- Limits ---------- */
+
+.us-limits {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 7px;
+  align-items: center;
+}
+.us-limit {
+  --fill: var(--ok);
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+.us-limit.is-warning {
+  --fill: var(--warn);
+}
+.us-limit.is-critical {
+  --fill: var(--crit);
+}
+.us-limit.is-stale {
+  opacity: 0.65;
+}
+.us-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.us-meter {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--track);
+}
+.us-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--fill);
+  transition: width 400ms ease-out;
+}
+/* How far through its window the clock is. */
+.us-tick {
+  position: absolute;
+  top: -3px;
+  width: 2px;
+  height: 12px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--text);
+  box-shadow: 0 0 0 1.5px var(--bg);
+}
+.us-pct {
+  min-width: 2.6em;
+  text-align: right;
+  font-family: var(--font-num);
+  font-size: var(--size-num);
+  font-weight: var(--num-weight);
+  font-variant-numeric: tabular-nums;
+  color: var(--fill);
+  line-height: 1.1;
+}
+.us-date {
+  text-align: right;
+  color: var(--muted);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Rows without a bar: limit resets, balances. */
+.us-extra {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+}
+.us-extra .us-label {
+  grid-column: 1;
+}
+.us-extra-note {
+  grid-column: 2 / 4;
+  color: var(--muted);
+  font-size: var(--size-small);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.us-extra-value {
+  grid-column: 4;
+  text-align: right;
+  font-family: var(--font-num);
+  font-size: var(--size-num);
+  font-weight: var(--num-weight);
+  font-variant-numeric: tabular-nums;
+}
+.us-extra-value.is-some {
+  color: var(--ok);
+}
+
+/* ---------- Layout: stack (two lines per limit) ---------- */
+
+.us[data-layout="stack"] {
+  --us-cols: 1fr max-content max-content;
+}
+.us[data-layout="stack"] .us-limits {
+  row-gap: 8px;
+}
+.us[data-layout="stack"] .us-limit {
+  grid-template-areas: "label date pct" "meter meter meter";
+  row-gap: 3px;
+}
+.us[data-layout="stack"] .us-limit > .us-label {
+  grid-area: label;
+}
+.us[data-layout="stack"] .us-meter {
+  grid-area: meter;
+  height: 4px;
+}
+.us[data-layout="stack"] .us-tick {
+  top: -3px;
+  height: 10px;
+}
+.us[data-layout="stack"] .us-date {
+  grid-area: date;
+}
+.us[data-layout="stack"] .us-pct {
+  grid-area: pct;
+}
+.us[data-layout="stack"] .us-extra .us-extra-note {
+  grid-column: 2;
+}
+.us[data-layout="stack"] .us-extra .us-extra-value {
+  grid-column: 3;
+}
+
+/* ---------- Layout: strip (label and % on a tall bar) ---------- */
+
+.us[data-layout="strip"] {
+  --us-cols: 1fr max-content;
+}
+.us[data-layout="strip"] .us-limits {
+  row-gap: 4px;
+}
+.us[data-layout="strip"] .us-limit {
+  grid-template-areas: "strip date";
+}
+.us[data-layout="strip"] .us-meter {
+  grid-area: strip;
+  height: 20px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.us[data-layout="strip"] .us-fill {
+  border-radius: 0;
+  background: color-mix(in srgb, var(--fill) 34%, transparent);
+  box-shadow: inset 0 -2px 0 var(--fill);
+}
+.us[data-layout="strip"] .us-tick {
+  top: 0;
+  height: 100%;
+  width: 1.5px;
+  box-shadow: none;
+  opacity: 0.8;
+}
+.us[data-layout="strip"] .us-limit > .us-label {
+  grid-area: strip;
+  z-index: 1;
+  padding-left: 7px;
+}
+.us[data-layout="strip"] .us-pct {
+  grid-area: strip;
+  z-index: 1;
+  justify-self: end;
+  padding-right: 7px;
+  font-size: var(--size);
+}
+.us[data-layout="strip"] .us-date {
+  grid-area: date;
+  min-width: 4.2em;
+}
+.us[data-layout="strip"] .us-extra {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 7px 0;
+}
+.us[data-layout="strip"] .us-extra-note {
+  flex: 1;
+}
+
+/* A narrow window turns the row layout into two lines. */
+@container (max-width: 250px) {
+  .us[data-layout="row"] .us-sheet {
+    --us-cols: 1fr max-content max-content;
+  }
+  .us[data-layout="row"] .us-limits {
+    row-gap: 8px;
+  }
+  .us[data-layout="row"] .us-limit {
+    grid-template-areas: "label date pct" "meter meter meter";
+    row-gap: 3px;
+  }
+  .us[data-layout="row"] .us-limit > .us-label {
+    grid-area: label;
+  }
+  .us[data-layout="row"] .us-meter {
+    grid-area: meter;
+  }
+  .us[data-layout="row"] .us-date {
+    grid-area: date;
+  }
+  .us[data-layout="row"] .us-pct {
+    grid-area: pct;
+  }
+  .us[data-layout="row"] .us-extra .us-extra-note {
+    grid-column: 2;
+  }
+  .us[data-layout="row"] .us-extra .us-extra-value {
+    grid-column: 3;
+  }
+}
+
+/* ---------- Compact mode: the two 5-hour limits ---------- */
+
+.us-compact {
+  --wails-draggable: drag;
+  flex-direction: row;
+  align-items: stretch;
+}
+.us-compact .us-body {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.us-compact .us-limits {
+  grid-template-columns: var(--us-cols);
+  column-gap: 8px;
+  row-gap: 6px;
+  padding: 8px 4px 8px 10px;
+}
+/* The buttons get their own column, clear of the window's resize edges. */
+.us-compact .us-tools {
+  order: 2;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 7px 6px 2px;
+}
+.us-compact .us-tools button {
+  width: 22px;
+  height: 22px;
+}
+
+/* ---------- Settings ---------- */
+
+.us-settings {
+  display: grid;
+  gap: 10px;
+  padding: 10px var(--pad) 12px;
+}
+.us-settings h2 {
+  margin: 0 0 2px;
+  font-family: var(--font-num);
+  font-size: var(--size-name);
+  font-weight: var(--num-weight);
+}
+.us-field {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  min-height: 24px;
+}
+.us-field small {
+  display: block;
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+.us-number {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.us-number input {
+  width: 3.6em;
+  padding: 2px 6px;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  background: var(--track);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  -moz-appearance: textfield;
+}
+.us-number input::-webkit-inner-spin-button {
+  display: none;
+}
+.us-switch {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 30px;
+  height: 17px;
+  margin: 0;
+  border-radius: 9px;
+  background: var(--track);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  cursor: pointer;
+  transition: background 120ms;
+}
+.us-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 120ms, background 120ms;
+}
+.us-switch:checked {
+  background: var(--ok);
+}
+.us-switch:checked::after {
+  transform: translateX(13px);
+  background: var(--bg);
+}
+.us-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+.us-actions button {
+  padding: 4px 10px;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  background: transparent;
+}
+.us-actions .us-primary {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+.us .us-quit {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: var(--size-small);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.us-error {
+  margin: 0;
+  color: var(--crit);
+  font-size: var(--size-small);
+}
+.us-empty {
+  margin: 0;
+  padding: 12px var(--pad);
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .us *,
+  .us *::before,
+  .us *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

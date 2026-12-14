@@ -1,0 +1,100 @@
+version: '3'
+
+# Run with `wails3 task <name>` (or `task <name>`).
+
+vars:
+  APP: usage-stats
+  BIN: bin/usage-stats
+  APP_ID: local.usagestats.UsageStats
+
+tasks:
+  build:
+    desc: Builds bin/usage-stats
+    deps: [frontend]
+    cmds:
+      - go build -tags production -trimpath -buildvcs=false -ldflags="-w -s" -o {{.BIN}} .
+    env:
+      CGO_ENABLED: "1"
+
+  run:
+    desc: Builds and runs the app (USAGE_STATS_FAKE=1 for sample data)
+    deps: [build]
+    cmds:
+      - ./{{.BIN}}
+
+  test:
+    desc: Runs the Go tests and the frontend type check
+    deps: [bindings, frontend:deps]
+    cmds:
+      - go test ./...
+      - cd frontend && pnpm exec vue-tsc --noEmit
+
+  icon:
+    desc: Redraws build/appicon.png
+    cmds:
+      - go run ./tools/genicon
+
+  install:
+    desc: Builds and installs the app for the current user (~/.local/bin and a launcher entry)
+    deps: [build]
+    cmds:
+      - mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
+      - install -m 755 {{.BIN}} ~/.local/bin/{{.APP}}
+      - install -m 644 build/appicon.png ~/.local/share/icons/hicolor/512x512/apps/{{.APP}}.png
+      - |
+        cat > ~/.local/share/applications/{{.APP_ID}}.desktop <<EOF
+        [Desktop Entry]
+        Type=Application
+        Name=Usage Stats
+        Comment=Usage limits and resets for Claude Code and OpenCode
+        Exec=$HOME/.local/bin/{{.APP}}
+        Icon={{.APP}}
+        Categories=Development;Utility;
+        StartupWMClass={{.APP_ID}}
+        Terminal=false
+        EOF
+      - update-desktop-database ~/.local/share/applications 2>/dev/null || true
+
+  release:
+    desc: Builds dist/usage-stats-<version>-linux-{amd64,arm64}.tar.gz (VERSION=x.y.z)
+    deps: [frontend]
+    vars:
+      VERSION: '{{.VERSION | default "dev"}}'
+    cmds:
+      - rm -rf dist && mkdir -p dist
+      # amd64: the cgo GTK backend, the same build as `task build`.
+      - CGO_ENABLED=1 GOARCH=amd64 go build -tags production -trimpath -buildvcs=false -ldflags="-w -s" -o dist/amd64/usage-stats .
+      # arm64: Wails' cgo-free backend, which cross-compiles without an arm64 toolchain.
+      - CGO_ENABLED=0 GOARCH=arm64 go build -tags production,purego -trimpath -buildvcs=false -ldflags="-w -s" -o dist/arm64/usage-stats .
+      - for: [amd64, arm64]
+        cmd: |
+          cp build/appicon.png LICENSE README.md dist/{{.ITEM}}/
+          tar -C dist/{{.ITEM}} -czf dist/usage-stats-{{.VERSION}}-linux-{{.ITEM}}.tar.gz usage-stats appicon.png LICENSE README.md
+      - cd dist && sha256sum *.tar.gz > SHA256SUMS
+
+  # ---- Steps of build ----
+
+  frontend:deps:
+    internal: true
+    dir: frontend
+    sources: [package.json, pnpm-lock.yaml]
+    generates: [node_modules/.modules.yaml]
+    cmds:
+      - pnpm install --frozen-lockfile
+
+  bindings:
+    internal: true
+    desc: Generates the frontend bindings for the Go service (frontend/bindings)
+    sources: ["*.go", "internal/**/*.go", go.mod, go.sum]
+    generates: ["frontend/bindings/**/*"]
+    cmds:
+      - wails3 generate bindings -clean=true -ts -i -silent
+
+  frontend:
+    internal: true
+    dir: frontend
+    deps: [frontend:deps, bindings]
+    sources: ["src/**/*", index.html, vite.config.ts, tsconfig.json, package.json, "bindings/**/*"]
+    generates: ["dist/**/*"]
+    cmds:
+      - pnpm run build
