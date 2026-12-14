@@ -200,10 +200,10 @@ test/nested/run.sh menu                 # tray menu checkboxes, Compact fits and
 test/nested/run.sh tooltip              # tray tooltip lines and the signal Plasma re-reads it on
 test/nested/run.sh offscreen            # a saved position on no screen is ignored
 USAGE_STATS_FAKE=ratelimited test/nested/run.sh stale   # screenshot of a rate-limited Claude with its previous numbers
-SCALE=1.75 test/nested/run.sh look      # the same at 175% scaling
 ```
 
-The nested tests run the app in a headless KWin with its own D-Bus and config, so nothing opens on your screen. They
+The nested tests run the app at 100% scaling: the headless KWin's `--scale` enlarges the virtual screen but doesn't
+scale the app, so fractional scaling is only checked on a real desktop. The nested tests run the app in a headless KWin with its own D-Bus and config, so nothing opens on your screen. They
 use sample data, so they make no requests to Anthropic or OpenCode. KWin state lines go to the journal:
 `journalctl --user --since -5min | grep INSPECT`.
 

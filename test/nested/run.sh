@@ -12,7 +12,8 @@
 #   test/nested/run.sh tooltip    # tray tooltip lines and the NewTitle signal
 #   USAGE_STATS_FAKE=ratelimited test/nested/run.sh stale   # previous numbers while rate limited
 #
-# SCALE=1.75 test/nested/run.sh look   runs the virtual screen at 175%.
+# SCALE=1.75 enlarges the virtual screen, but the app still renders at 100%:
+# nested KWin doesn't pass the scale on to clients.
 #
 # KWin script output (INSPECT lines) goes to the user journal:
 #   journalctl --user --since -5min | grep INSPECT
