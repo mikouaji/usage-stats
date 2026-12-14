@@ -12,12 +12,17 @@ import (
 type Fake struct {
 	Provider    string
 	RateLimited bool
+	// NotInstalled reports the service as not installed (hidden).
+	NotInstalled bool
 }
 
 func (f Fake) ID() string { return f.Provider }
 
 func (f Fake) Fetch(context.Context) Report {
 	now := time.Now()
+	if f.NotInstalled {
+		return Report{ID: f.Provider, Status: StatusNotInstalled, UpdatedAt: now}
+	}
 	at := func(d time.Duration) *time.Time { t := now.Add(d).Truncate(time.Minute); return &t }
 	if f.Provider == "claude" && f.RateLimited {
 		read := now.Add(-20 * time.Minute)

@@ -163,6 +163,9 @@ function setCompact(on: boolean) {
         <div v-else-if="reports.length" class="us-sheet">
           <ProviderPanel v-for="r in reports" :key="r.id" :report="r" :now="now" :dates="appearance.dates" @open="AppService.OpenURL" />
         </div>
+        <p v-else-if="snapshot?.checked" class="us-empty">
+          Neither Claude Code nor OpenCode was found. Install and sign in to one of them; it shows up here by itself.
+        </p>
         <p v-else class="us-empty">Reading your limits</p>
       </div>
     </div>

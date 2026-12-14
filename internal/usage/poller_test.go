@@ -283,3 +283,17 @@ func TestParallelRunsReadTheServiceOnce(t *testing.T) {
 		t.Errorf("4 parallel runs read the service %d times, want 1", total)
 	}
 }
+
+func TestNotInstalledIsLeftOutOnceChecked(t *testing.T) {
+	present := &countingProvider{id: "claude"}
+	missing := Fake{Provider: "opencode", NotInstalled: true}
+	p := NewPoller([]Provider{present, missing}, threeMinutes, "", nil)
+	if p.Snapshot().Checked {
+		t.Error("checked before any read")
+	}
+	p.fetch(context.Background(), p.due(time.Now()))
+	s := p.Snapshot()
+	if !s.Checked || len(s.Reports) != 1 || s.Reports[0].ID != "claude" {
+		t.Errorf("snapshot %+v", s)
+	}
+}

@@ -59,9 +59,9 @@ JSON shape (`schema` 1):
 
 Field meanings. Fields marked "optional" are left out of the JSON when empty, so check for them before use:
 
-- `providers[].id`: `claude` or `opencode`. A provider is missing when it has never been read.
+- `providers[].id`: `claude` or `opencode`. A provider is left out when its CLI isn't installed on this machine (no `~/.claude`, or no OpenCode database), or when it has never been read. An empty `providers` list with exit code 1 means neither is installed.
 - `plan`, `message` (optional): the plan name, and why the last read failed or what setup is missing.
-- `status`: `ok`; `error` (the last read failed, see `message`); `unconfigured` (the CLI for that service is not signed in).
+- `status`: `ok`; `error` (the last read failed, see `message`); `unconfigured` (the CLI is installed but not signed in, or `sqlite3` is missing for OpenCode; `message` says which).
 - `stale`: true when the last read failed and `limits` are the previous numbers, read at `asOf`. Treat them as a lower bound on usage.
 - `limits[].window`: `five_hour`, `weekly` or `monthly`. Claude may report several weekly limits, one for all models and one per model (`label` is the model name, for example `Fable`).
 - `limits[].percentUsed`: 0 to 100 of that window's allowance; `null` when unknown.

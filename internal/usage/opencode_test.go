@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,3 +148,34 @@ func TestOpenCodeExpiredTokenDoesNotCallServer(t *testing.T) {
 }
 
 func formatMillis(ms int64) string { return strconv.FormatInt(ms, 10) }
+
+func TestOpenCodeNotInstalled(t *testing.T) {
+	o := &OpenCode{DBPath: filepath.Join(t.TempDir(), "opencode.db"), Base: "http://127.0.0.1:1"}
+	if r := o.Fetch(context.Background()); r.Status != StatusNotInstalled {
+		t.Fatalf("status %s, want not installed (no opencode.db)", r.Status)
+	}
+}
+
+func TestOpenCodeInstalledButNotSignedIn(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 not installed")
+	}
+	path := filepath.Join(t.TempDir(), "opencode.db")
+	sql := `CREATE TABLE credential (id INTEGER PRIMARY KEY, integration_id TEXT, active INTEGER, value TEXT);`
+	if out, err := exec.Command("sqlite3", path, sql).CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3: %v %s", err, out)
+	}
+	r := (&OpenCode{DBPath: path, Base: "http://127.0.0.1:1"}).Fetch(context.Background())
+	if r.Status != StatusUnconfigured || !strings.Contains(r.Message, "opencode auth login") {
+		t.Fatalf("status %s message %q", r.Status, r.Message)
+	}
+}
+
+func TestOpenCodeWithoutSqlite(t *testing.T) {
+	db := newOpenCodeDB(t, `{"access":"oc-tok"}`)
+	t.Setenv("PATH", t.TempDir()) // no sqlite3 on the PATH
+	r := (&OpenCode{DBPath: db, Base: "http://127.0.0.1:1"}).Fetch(context.Background())
+	if r.Status != StatusUnconfigured || !strings.Contains(r.Message, "sqlite3") {
+		t.Fatalf("status %s message %q", r.Status, r.Message)
+	}
+}

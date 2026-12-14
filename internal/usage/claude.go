@@ -136,6 +136,10 @@ func (c *Claude) Fetch(ctx context.Context) Report {
 	r := Report{ID: "claude", Name: "Claude Code", ShortName: "Claude", Status: StatusOK, Meter: DefaultMeter(),
 		UpdatedAt: time.Now(), Link: "https://claude.ai/settings/usage"}
 
+	if _, err := os.Stat(filepath.Join(c.home(), ".claude")); err != nil {
+		r.Status = StatusNotInstalled
+		return r
+	}
 	creds, err := c.readCredentials()
 	if err != nil {
 		// Claude Code may be rewriting the file right now; try once more.

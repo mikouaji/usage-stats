@@ -185,11 +185,14 @@ func (p *Poller) Reschedule() {
 func (p *Poller) Snapshot() Snapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := Snapshot{}
+	s := Snapshot{Checked: true}
 	for _, pr := range p.providers {
 		id := pr.ID()
-		if r, ok := p.reports[id]; ok {
+		if r, ok := p.reports[id]; ok && r.Status != StatusNotInstalled {
 			s.Reports = append(s.Reports, r)
+		}
+		if p.sched[id].LastAttempt.IsZero() {
+			s.Checked = false
 		}
 		if p.refreshing[id] {
 			s.Refreshing = true
@@ -273,7 +276,7 @@ func (p *Poller) fetch(ctx context.Context, due []Provider) {
 		prev, had := p.reports[r.ID]
 		// A failed read keeps the last good numbers on screen, marked by the
 		// status and message (see Report.Stale).
-		if r.Status != StatusOK && had && len(r.Limits) == 0 {
+		if r.Status != StatusOK && r.Status != StatusNotInstalled && had && len(r.Limits) == 0 {
 			r.Limits = prev.Limits
 			r.Resets = prev.Resets
 			r.Balances = prev.Balances

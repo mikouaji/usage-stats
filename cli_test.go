@@ -79,3 +79,17 @@ func TestMoney(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIHidesNotInstalled(t *testing.T) {
+	t.Setenv("USAGE_STATS_FAKE", "claudeonly")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var out bytes.Buffer
+	_, code := runCLI([]string{"status", "--json"}, &out, &out)
+	var s cliSnapshot
+	if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 || len(s.Providers) != 1 || s.Providers[0].ID != "claude" {
+		t.Errorf("code %d providers %+v", code, s.Providers)
+	}
+}

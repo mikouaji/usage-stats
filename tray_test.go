@@ -45,4 +45,23 @@ func TestTrayRings(t *testing.T) {
 	if inner != icon.NoData {
 		t.Errorf("inner %+v, want no data (no 5-hour limit)", inner)
 	}
+
+	// Once checked, a service that isn't installed has no ring.
+	snap.Checked = true
+	snap.Reports = snap.Reports[:1]
+	if _, inner := trayRings(snap); inner != icon.Hidden {
+		t.Errorf("inner %+v, want hidden (OpenCode not installed)", inner)
+	}
+}
+
+func TestTrayTooltipNotSignedInAndNothingFound(t *testing.T) {
+	snap := usage.Snapshot{Checked: true, Reports: []usage.Report{
+		{ID: "opencode", ShortName: "OpenCode", Status: usage.StatusUnconfigured},
+	}}
+	if got := trayTooltip(snap); got != "OpenCode: not signed in" {
+		t.Errorf("got %q", got)
+	}
+	if got := trayTooltip(usage.Snapshot{Checked: true}); got != "Neither Claude Code nor OpenCode found" {
+		t.Errorf("got %q", got)
+	}
 }

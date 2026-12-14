@@ -7,6 +7,7 @@ import LimitRow from "./LimitRow.vue";
 const props = defineProps<{ reports: Report[]; now: number; dates: DateStyle }>();
 
 function note(r: Report): string {
+  if (r.status === "unconfigured") return "not signed in";
   if (r.status !== "ok") return `no data, next try ${clock(r.nextAt)}`;
   return r.message || "no 5-hour limit";
 }

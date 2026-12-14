@@ -18,7 +18,8 @@ For scripts and AI agents there is a command-line mode that prints the numbers a
 [Command line](#command-line).
 
 The tray icon has two rings: the outer one fills with the Claude 5-hour usage, the inner one with the OpenCode 5-hour
-usage. Each turns orange from 75% and red from 90%; a grey ring has no data. Hovering the icon shows one line per
+usage. Each turns orange from 75% and red from 90%; a grey ring has no data, and a service that
+isn't installed has no ring. Hovering the icon shows one line per
 service with its 5-hour usage and reset time.
 
 ## Requirements
@@ -28,7 +29,9 @@ service with its 5-hour usage and reset time.
 - **GTK 4 and WebKitGTK 6 at runtime** (Fedora 40+, Debian 13, Ubuntu 24.04+, Arch).
 - **`sqlite3`** on the `PATH`, to read the OpenCode sign-in.
 - **The CLIs, signed in:** Claude Code with a Claude subscription, and/or OpenCode with an OpenCode Console sign-in
-  (`opencode auth login`, then pick OpenCode). A service that isn't set up just shows a short note.
+  (`opencode auth login`, then pick OpenCode). You only need the one(s) you use: a
+  service whose CLI isn't installed is hidden everywhere (window, compact mode, tray, `status`), and shows up by
+  itself once you install it. One that is installed but not signed in shows a short note saying what to do.
 
 ## Install a release
 

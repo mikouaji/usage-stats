@@ -84,15 +84,18 @@ func (t *tray) update(snap usage.Snapshot) {
 }
 
 // trayRings is the icon: the outer ring is the Claude 5-hour usage, the
-// inner ring the OpenCode 5-hour usage.
+// inner ring the OpenCode 5-hour usage. A service that isn't installed
+// (not in the snapshot once it is checked) has no ring.
 func trayRings(snap usage.Snapshot) (outer, inner icon.Ring) {
 	outer, inner = icon.NoData, icon.NoData
+	if snap.Checked {
+		outer, inner = icon.Hidden, icon.Hidden
+	}
 	for _, r := range snap.Reports {
-		l := r.FiveHour()
-		if l == nil || l.Percent == nil {
-			continue
+		ring := icon.NoData
+		if l := r.FiveHour(); l != nil && l.Percent != nil {
+			ring = icon.Ring{Fraction: math.Min(*l.Percent/100, 1), Level: iconLevel[l.Level]}
 		}
-		ring := icon.Ring{Fraction: math.Min(*l.Percent/100, 1), Level: iconLevel[l.Level]}
 		switch r.ID {
 		case "claude":
 			outer = ring
@@ -130,11 +133,16 @@ func trayTooltip(snap usage.Snapshot) string {
 				line += " (as of " + r.UpdatedAt.Local().Format("15:04") + ")"
 			}
 			lines = append(lines, line)
+		case r.Status == usage.StatusUnconfigured:
+			lines = append(lines, r.ShortName+": not signed in")
 		case r.Status != usage.StatusOK:
 			lines = append(lines, r.ShortName+": no data")
 		default:
 			lines = append(lines, r.ShortName+": no 5-hour limit")
 		}
+	}
+	if len(lines) == 0 && snap.Checked {
+		return "Neither Claude Code nor OpenCode found"
 	}
 	if len(lines) == 0 {
 		return "Reading your limits"

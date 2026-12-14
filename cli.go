@@ -35,6 +35,9 @@ rate limit, come from the cache.
 Exit codes: 0 numbers printed, 1 no numbers for any service, 2 bad
 arguments.
 
+A service whose CLI isn't installed is left out; one that is installed
+but not signed in has "status": "unconfigured" and a "message".
+
 JSON: {"schema":1, "generatedAt", "providers":[{"id", "name", "plan"?,
 "status": "ok"|"error"|"unconfigured", "message"?, "stale", "asOf",
 "nextReadAt", "limits":[{"id", "label", "window":
@@ -97,7 +100,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
 	} else {
-		printText(stdout, out)
+		printText(stdout, out, snap.Checked)
 	}
 	for _, p := range out.Providers {
 		if len(p.Limits) > 0 || len(p.Balances) > 0 {
@@ -174,8 +177,12 @@ func cliOutput(snap usage.Snapshot, now time.Time) cliSnapshot {
 
 // ---- Text ----
 
-func printText(w io.Writer, s cliSnapshot) {
-	if len(s.Providers) == 0 {
+func printText(w io.Writer, s cliSnapshot, checked bool) {
+	switch {
+	case len(s.Providers) == 0 && checked:
+		fmt.Fprintln(w, "Neither Claude Code nor OpenCode was found on this machine.")
+		return
+	case len(s.Providers) == 0:
 		fmt.Fprintln(w, "No usage data yet. Run without --cached, or start the app.")
 		return
 	}

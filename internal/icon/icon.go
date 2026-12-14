@@ -1,6 +1,7 @@
 // Package icon draws the tray and app icon: two rings, one per service. The
 // outer ring fills with the Claude 5-hour usage, the inner one with the
-// OpenCode 5-hour usage, each in the colour of its own level.
+// OpenCode 5-hour usage, each in the colour of its own level. The ring of a
+// service that isn't installed is not drawn.
 package icon
 
 import (
@@ -35,10 +36,14 @@ var fills = map[Level]color.NRGBA{LevelNormal: normal, LevelWarning: warning, Le
 type Ring struct {
 	Fraction float64 // 0..1 of the ring to fill
 	Level    Level
+	Hidden   bool // not drawn at all
 }
 
-// NoData is a ring without data.
-var NoData = Ring{Fraction: -1}
+// NoData is a ring without data; Hidden is a ring that isn't drawn.
+var (
+	NoData = Ring{Fraction: -1}
+	Hidden = Ring{Hidden: true}
+)
 
 // Rings renders a size×size PNG with the outer and inner ring.
 func Rings(size int, outer, inner Ring) []byte {
@@ -56,6 +61,9 @@ func Rings(size int, outer, inner Ring) []byte {
 		for x := 0; x < size; x++ {
 			var out color.NRGBA
 			for _, b := range bands {
+				if b.ring.Hidden {
+					continue
+				}
 				var tr, fl int
 				for sy := 0; sy < ss; sy++ {
 					for sx := 0; sx < ss; sx++ {

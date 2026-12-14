@@ -11,7 +11,8 @@ import (
 const (
 	StatusOK           = "ok"
 	StatusError        = "error"        // the last read failed; Limits may hold older data
-	StatusUnconfigured = "unconfigured" // the provider needs setup before it can read anything
+	StatusUnconfigured = "unconfigured" // installed, but needs setup (a sign-in) before it can read anything
+	StatusNotInstalled = "not_installed" // the service's CLI isn't on this machine; the report is not shown
 )
 
 // Window kinds. The 5-hour window is the one compact mode and the tray show.
@@ -182,9 +183,14 @@ type Provider interface {
 
 // Snapshot is everything the UI shows.
 type Snapshot struct {
+	// Reports of the installed services; a service that isn't installed is
+	// left out.
 	Reports     []Report  `json:"reports"`
 	Refreshing  bool      `json:"refreshing"`
 	NextRefresh time.Time `json:"nextRefresh"`
+	// Checked is true once every service has been looked at, so an empty
+	// Reports means none is installed.
+	Checked bool `json:"checked"`
 }
 
 func DefaultMeter() Meter { return Meter{Warning: 75, Critical: 90} }

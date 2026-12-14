@@ -128,10 +128,21 @@ func TestClaudeRateLimitBacksOff(t *testing.T) {
 	}
 }
 
-func TestClaudeNoCredentials(t *testing.T) {
+func TestClaudeNotInstalled(t *testing.T) {
 	r := (&Claude{Home: t.TempDir(), URL: "http://127.0.0.1:1"}).Fetch(context.Background())
-	if r.Status != StatusUnconfigured {
-		t.Fatalf("status %s", r.Status)
+	if r.Status != StatusNotInstalled {
+		t.Fatalf("status %s, want not installed (no ~/.claude)", r.Status)
+	}
+}
+
+func TestClaudeInstalledButNotSignedIn(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := (&Claude{Home: home, URL: "http://127.0.0.1:1"}).Fetch(context.Background())
+	if r.Status != StatusUnconfigured || r.Message == "" {
+		t.Fatalf("status %s message %q", r.Status, r.Message)
 	}
 }
 

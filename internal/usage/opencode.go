@@ -65,15 +65,32 @@ type billingStatus struct {
 	BalanceMicroCents   *string `json:"balanceMicroCents"`
 }
 
-var errNoGoPlan = errors.New("no Go plan")
+var (
+	errNoGoPlan     = errors.New("no Go plan")
+	errNotInstalled = errors.New("OpenCode is not installed")
+	errNoSqlite     = errors.New("sqlite3 not found")
+	errNotSignedIn  = errors.New("no OpenCode Console sign-in")
+)
 
 func (o *OpenCode) Fetch(ctx context.Context) Report {
 	r := Report{ID: "opencode", Name: "OpenCode", ShortName: "OpenCode", Status: StatusOK, Meter: DefaultMeter(), UpdatedAt: time.Now()}
 
 	cred, err := o.readCredential(ctx)
-	if err != nil {
+	switch {
+	case errors.Is(err, errNotInstalled):
+		r.Status = StatusNotInstalled
+		return r
+	case errors.Is(err, errNoSqlite):
+		r.Status = StatusUnconfigured
+		r.Message = "Install sqlite3 so the app can read the OpenCode sign-in."
+		return r
+	case errors.Is(err, errNotSignedIn):
 		r.Status = StatusUnconfigured
 		r.Message = "Sign in to the OpenCode Console in the CLI: opencode auth login, then pick OpenCode."
+		return r
+	case err != nil:
+		r.Status = StatusError
+		r.Message = "Can't read the OpenCode sign-in: " + err.Error()
 		return r
 	}
 	if cred.Metadata.OrgID != "" {
@@ -149,7 +166,10 @@ func (o *OpenCode) dbPath() string {
 func (o *OpenCode) readCredential(ctx context.Context) (*opencodeCredential, error) {
 	path := o.dbPath()
 	if _, err := os.Stat(path); err != nil {
-		return nil, err
+		return nil, errNotInstalled
+	}
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		return nil, errNoSqlite
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -161,14 +181,14 @@ func (o *OpenCode) readCredential(ctx context.Context) (*opencodeCredential, err
 	}
 	raw := strings.TrimSpace(string(out))
 	if raw == "" {
-		return nil, errors.New("no OpenCode Console sign-in")
+		return nil, errNotSignedIn
 	}
 	var c opencodeCredential
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		return nil, err
 	}
 	if c.Access == "" {
-		return nil, errors.New("no access token")
+		return nil, errNotSignedIn
 	}
 	return &c, nil
 }
