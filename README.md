@@ -202,9 +202,10 @@ test/nested/run.sh offscreen            # a saved position on no screen is ignor
 USAGE_STATS_FAKE=ratelimited test/nested/run.sh stale   # screenshot of a rate-limited Claude with its previous numbers
 ```
 
-The nested tests run the app at 100% scaling: the headless KWin's `--scale` enlarges the virtual screen but doesn't
-scale the app, so fractional scaling is only checked on a real desktop. The nested tests run the app in a headless KWin with its own D-Bus and config, so nothing opens on your screen. They
-use sample data, so they make no requests to Anthropic or OpenCode. KWin state lines go to the journal:
+The nested tests run the app in a headless KWin with its own D-Bus and config, so nothing opens on your screen. They
+use sample data, so they make no requests to Anthropic or OpenCode. They run the app at 100% scaling: the headless
+KWin's `--scale` enlarges the virtual screen but doesn't scale the app, so fractional scaling is only checked on a real
+desktop. KWin state lines go to the journal:
 `journalctl --user --since -5min | grep INSPECT`.
 
 `USAGE_STATS_FAKE=1 ./bin/usage-stats` runs the app with the same sample data; `USAGE_STATS_FAKE=ratelimited` shows
