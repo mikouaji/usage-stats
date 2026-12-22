@@ -444,20 +444,98 @@ static const struct wl_keyboard_listener kbd_l = {
     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
 };
 
+// usage-stats patch: cursor-shape-v1, written out by hand because the host ships no generated code
+// for it. Only what a pointer needs: manager.get_pointer and device.set_shape.
+static const struct wl_interface us_cursor_device_interface;
+static const struct wl_interface *us_cursor_types[] = { &us_cursor_device_interface, &wl_pointer_interface, NULL, NULL };
+static const struct wl_message us_cursor_mgr_requests[] = {
+    { "destroy", "", us_cursor_types + 2 },
+    { "get_pointer", "no", us_cursor_types + 0 },
+};
+static const struct wl_interface us_cursor_mgr_interface = {
+    "wp_cursor_shape_manager_v1", 1, 2, us_cursor_mgr_requests, 0, NULL,
+};
+static const struct wl_message us_cursor_device_requests[] = {
+    { "destroy", "", us_cursor_types + 2 },
+    { "set_shape", "uu", us_cursor_types + 2 },
+};
+static const struct wl_interface us_cursor_device_interface = {
+    "wp_cursor_shape_device_v1", 1, 2, us_cursor_device_requests, 0, NULL,
+};
+
+#define US_EDGE_PT 5.0
+
+// The xdg_toplevel resize edge under the pointer, or 0 (also for windows with a system frame).
+static uint32_t us_edge_at(const LinuxShell *s) {
+    if (!s->is_panel) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
+    uint32_t e = XDG_TOPLEVEL_RESIZE_EDGE_NONE;
+    if (s->ptr_y < US_EDGE_PT) e |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+    else if (s->ptr_y >= (double)s->h_pt - US_EDGE_PT) e |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+    if (s->ptr_x < US_EDGE_PT) e |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+    else if (s->ptr_x >= (double)s->w_pt - US_EDGE_PT) e |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+    return e;
+}
+
+static void us_set_cursor(LinuxShell *s, uint32_t edge) {
+    if (!s->cursor_mgr || !s->wl_ptr) return;
+    if (!s->cursor_dev) {
+        s->cursor_dev = wl_proxy_marshal_flags(s->cursor_mgr, 1, &us_cursor_device_interface, 1, 0, NULL, s->wl_ptr);
+        if (!s->cursor_dev) return;
+    }
+    // wp_cursor_shape_device_v1.shape: default 1, e-resize 18 .. w-resize 25, ew 26, ns 27, nesw 28, nwse 29.
+    uint32_t shape = s->ptr_kind == UI_CURSOR_POINTER ? 4u : (s->ptr_kind == UI_CURSOR_TEXT ? 9u : 1u);
+    switch (edge) {
+        case XDG_TOPLEVEL_RESIZE_EDGE_TOP: case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM: shape = 27u; break;
+        case XDG_TOPLEVEL_RESIZE_EDGE_LEFT: case XDG_TOPLEVEL_RESIZE_EDGE_RIGHT: shape = 26u; break;
+        case XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT: case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT: shape = 29u; break;
+        case XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT: case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT: shape = 28u; break;
+        default: break;
+    }
+    wl_proxy_marshal_flags(s->cursor_dev, 1, NULL, 1, 0, s->ptr_enter_serial, shape);
+}
+
+static void us_track_edge(LinuxShell *s, bool force) {
+    uint32_t e = us_edge_at(s);
+    if (!force && e == s->ptr_edge) return;
+    s->ptr_edge = e;
+    us_set_cursor(s, e);
+}
+
+// Hands the pressed pointer to the compositor as a window move. The compositor keeps the release,
+// so the toolkit gets one here.
+UI_LINUX_INTERNAL uint64_t wayland_start_move(LinuxShell *s) {
+    if (!s->xdg_top || !s->wl_seat || s->ptr_serial == 0u) return 0u;
+    xdg_toplevel_move(s->xdg_top, s->wl_seat, s->ptr_serial);
+    s->ptr_serial = 0u;
+    s->ptr_grabbed = true;
+    push_point(s, EV_UP, s->ptr_x, s->ptr_y);
+    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0u; }
+    return 1u;
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)ser; (void)sf;
+    (void)p; (void)sf;
     LinuxShell *s = d;
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    s->ptr_enter_serial = ser;
+    s->ptr_grabbed = false;
+    us_track_edge(s, true);
+    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+// The toolkit has no leave event: a point outside the window clears its hover.
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+    (void)p; (void)ser; (void)sf;
+    push_point((LinuxShell *)d, EV_MOVE, -100.0, -100.0);
+}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
     LinuxShell *s = d;
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    us_track_edge(s, false);
     push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
 }
 // A press and a release carry the point they happened at, so the host can tell a click from a drag.
@@ -465,6 +543,19 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     (void)p; (void)t;
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+    if (button == 0x110u && state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        s->ptr_serial = ser;
+        uint32_t edge = us_edge_at(s);
+        if (edge != XDG_TOPLEVEL_RESIZE_EDGE_NONE && s->xdg_top && s->wl_seat) {
+            xdg_toplevel_resize(s->xdg_top, s->wl_seat, ser, edge);
+            s->ptr_serial = 0u;
+            s->ptr_grabbed = true;
+            return;
+        }
+    } else if (button == 0x110u) {
+        s->ptr_serial = 0u;
+        if (s->ptr_grabbed) { s->ptr_grabbed = false; return; }
+    }
     if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
@@ -496,6 +587,10 @@ static void release_wl_keyboard(LinuxShell *s) {
 }
 
 static void release_wl_pointer(LinuxShell *s) {
+    if (s->cursor_dev) {
+        wl_proxy_marshal_flags(s->cursor_dev, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+        s->cursor_dev = NULL;
+    }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
@@ -711,6 +806,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
         s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2u ? ver : 2u);
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
+    } else if (strcmp(iface, us_cursor_mgr_interface.name) == 0 && !s->cursor_mgr) {
+        s->cursor_mgr = wl_registry_bind(reg, name, &us_cursor_mgr_interface, 1);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -791,6 +888,10 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->active_out = 0;
     s->has_active_out = false;
     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
+    if (s->cursor_mgr) {
+        wl_proxy_marshal_flags(s->cursor_mgr, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+        s->cursor_mgr = NULL;
+    }
     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }
     s->wl_comp_ver = 0u;
@@ -893,6 +994,17 @@ fail:
     return false;
 }
 
+// usage-stats patch: descriptors the app wants to be woken for (its D-Bus socket).
+#define US_FD_WATCHES 8u
+typedef struct { LinuxShell *shell; int fd; uint32_t kind; bool armed; } UsFdWatch;
+static UsFdWatch g_us_watch[US_FD_WATCHES];
+
+static void us_drop_watches(const LinuxShell *s) {
+    for (uint32_t i = 0u; i < US_FD_WATCHES; i++) {
+        if (g_us_watch[i].shell == s) g_us_watch[i] = (UsFdWatch){ 0 };
+    }
+}
+
 // Waits for compositor input; false when the connection is gone and will never answer again.
 UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
     // Read through prepare_read so no other reader of this display can lose an event.
@@ -909,17 +1021,27 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
         }
         wl_events |= POLLOUT;
     }
-    struct pollfd pfds[2] = {
+    // A negative descriptor is skipped by poll.
+    struct pollfd pfds[2u + US_FD_WATCHES] = {
         { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events },
         { .fd = s->wake_fds[0], .events = POLLIN },
     };
-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+    for (uint32_t i = 0u; i < US_FD_WATCHES; i++) {
+        bool on = g_us_watch[i].shell == s && g_us_watch[i].armed;
+        pfds[2u + i] = (struct pollfd){ .fd = on ? g_us_watch[i].fd : -1, .events = POLLIN };
+    }
+    nfds_t nfds = 2u + US_FD_WATCHES;
     int n = poll(pfds, nfds, timeout);
     if (n < 0) {
         wl_display_cancel_read(s->wl_dpy);
         return errno == EINTR;
     }
-    if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
+    if (pfds[1].revents & POLLIN) drain_wake(s);
+    for (uint32_t i = 0u; i < US_FD_WATCHES; i++) {
+        if (pfds[2u + i].revents == 0) continue;
+        g_us_watch[i].armed = false;
+        ui_linux_push(s, (HostEvent){ .kind = g_us_watch[i].kind, .a = g_us_watch[i].fd, .t_ns = mono_ns() });
+    }
     if (n > 0 && (pfds[0].revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
     wl_display_cancel_read(s->wl_dpy);
     // A hung-up display reports readable forever: the caller quits instead of polling it again.

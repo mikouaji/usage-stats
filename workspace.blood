@@ -1,0 +1,4 @@
+/// `app` is the app. The rest is Blood's own ui library, see pkg/README.md.
+Workspace {
+    members: ["app", "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"]
+}

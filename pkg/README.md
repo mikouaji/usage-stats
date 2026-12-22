@@ -11,6 +11,7 @@ They are a copy instead of a `.Blood` dependency for two reasons:
   - moving a frameless window (`blood_ui_start_move`), and resizing it at its edges
   - mouse cursors
   - waking for a file descriptor (`blood_ui_watch_fd`). Without it `Shell.fd` polls every 4 ms.
+  - the box of a drawn node (`Runner.rect_of`), so the window can follow its content's height
   - wgpu-native linked from `pkg/ui/linux/lib` into the binary, not loaded from `/usr/local/lib`
 
 `tools/fetch-wgpu.sh` downloads wgpu-native, which isn't in git.

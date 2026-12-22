@@ -160,6 +160,14 @@ typedef struct LinuxShell {
     int32_t               pending_w, pending_h;
     bool                  pending_full;
     double                ptr_x, ptr_y;
+    // usage-stats patch: frameless panels move and resize through the compositor.
+    uint32_t              ptr_serial;
+    uint32_t              ptr_enter_serial;
+    uint32_t              ptr_edge;
+    bool                  ptr_grabbed;
+    uint32_t              ptr_kind;
+    struct wl_proxy      *cursor_mgr;
+    struct wl_proxy      *cursor_dev;
     bool                  axis_fine;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).

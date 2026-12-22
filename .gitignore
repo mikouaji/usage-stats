@@ -8,3 +8,6 @@ frontend/bindings/
 frontend/node_modules/
 .task/
 .wails/
+.blood/
+# Fetched by tools/fetch-wgpu.sh
+pkg/ui/linux/lib/

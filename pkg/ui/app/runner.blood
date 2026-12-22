@@ -767,6 +767,13 @@ pub fn Runner.restore_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64
     if ix < tail { r.live.swap(ix, tail) }
 }
 
+/// usage-stats patch: the laid-out box of `node` in the window `id`, so a window can follow the
+/// height of its content.
+pub fn Runner.rect_of<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id) -> Option<ui.Rect> {
+    let .Some(ix) = r.find_slot(id) else { return .None }
+    r.live[ix].session.scene.rect_of(node)
+}
+
 /// Invokes `body` with the mutable `ui.Window` for `id` (e.g. for GPU media cleanup or
 /// host-specific window knobs). Returns `false` if `id` is not open.
 @inline

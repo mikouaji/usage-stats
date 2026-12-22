@@ -7,7 +7,6 @@ Package {
     caps: []
     test_caps: [.Fs, .Env, .Process]
     batches: [
-        Batch { name: "abi", include: ["pkg/abi/*.blood"], exclude: ["pkg/abi/*_tests.blood"] }
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/abi/*_tests.blood"] }
+        Batch { name: "abi", include: ["pkg/abi/*.blood"] }
     ]
 }

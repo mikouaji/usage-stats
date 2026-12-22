@@ -1090,6 +1090,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     s->a11y = NULL;
     pthread_mutex_unlock(&g_linux_a11y_mu);
 #endif
+    us_drop_watches(s);
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
@@ -1313,7 +1314,11 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
-    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
+    if (s->kind == UI_SURFACE_WAYLAND && kind != s->ptr_kind) {
+        s->ptr_kind = kind;
+        us_set_cursor(s, s->ptr_edge);
+    }
+    return s->kind == UI_SURFACE_HEADLESS || s->kind == UI_SURFACE_WAYLAND ? 1u : 0u;
 }
 
 uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_t rects_len, uint64_t blocking_len) {
@@ -1611,11 +1616,35 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     return 0u;
 #endif
 }
+// usage-stats patch: one-shot read-readiness watches, polled with the display in wayland_wait.
+// Used from the UI thread only. A handle is the slot number plus one.
 uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind; return 0u;
+    if (fd < 0) return 0u;
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0u;
+    for (uint32_t i = 0u; i < US_FD_WATCHES; i++) {
+        if (g_us_watch[i].shell) continue;
+        g_us_watch[i] = (UsFdWatch){ .shell = s, .fd = fd, .kind = event_kind, .armed = true };
+        return (uint64_t)i + 1uLL;
+    }
+    return 0u;
 }
-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
+uint64_t blood_ui_rearm_fd(uint64_t watch) {
+    if (watch == 0uLL || watch > US_FD_WATCHES || !g_us_watch[watch - 1uLL].shell) return 0u;
+    g_us_watch[watch - 1uLL].armed = true;
+    return 1u;
+}
+uint64_t blood_ui_unwatch_fd(uint64_t watch) {
+    if (watch == 0uLL || watch > US_FD_WATCHES || !g_us_watch[watch - 1uLL].shell) return 0u;
+    g_us_watch[watch - 1uLL] = (UsFdWatch){ 0 };
+    return 1u;
+}
+// usage-stats patch: moves the window with the pointer, from the press being handled.
+uint64_t blood_ui_start_move(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0u;
+    return wayland_start_move(s);
+}
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }
