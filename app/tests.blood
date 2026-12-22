@@ -1,0 +1,421 @@
+/// Tests of everything that needs no desktop. test/nested/ has the ones for the window, the tray
+/// and KWin. No test contacts Anthropic or OpenCode.
+namespace usage
+
+priv const HOME: str = "/home/me"
+
+/// 2030-01-10 12:00 UTC.
+priv fn noon() -> usage.Time { usage.Time.parse("2030-01-10T12:00:00Z") }
+
+/// The shape of an /api/oauth/usage?cedar_ember=1 response, trimmed, with made-up values.
+priv const CLAUDE_ANSWER: str = "{
+ \"five_hour\": {\"utilization\": 41.0, \"resets_at\": \"2030-01-07T13:00:00.000000+00:00\"},
+ \"seven_day\": {\"utilization\": 12.0, \"resets_at\": \"2030-01-14T09:00:00.000000+00:00\"},
+ \"cedar_ember\": {
+  \"eligible\": true, \"ineligible_reason\": null, \"cooldown_until\": null,
+  \"grants\": [{\"id\": \"example-grant\", \"label\": \"Example reset grant\", \"resets_total\": 1, \"resets_left\": 0,
+   \"ends_at\": \"2030-03-01T00:00:00+00:00\", \"clears\": [\"five_hour\"], \"paused\": false, \"usable_now\": false}]
+ },
+ \"limits\": [
+  {\"kind\": \"session\", \"group\": \"session\", \"percent\": 41, \"percent_precise\": 41.2, \"resets_at\": \"2030-01-07T13:00:00.000000+00:00\", \"scope\": null},
+  {\"kind\": \"weekly_all\", \"group\": \"weekly\", \"percent\": 12, \"percent_precise\": 12.4, \"resets_at\": \"2030-01-14T09:00:00.000000+00:00\", \"scope\": null},
+  {\"kind\": \"weekly_scoped\", \"group\": \"weekly\", \"percent\": 9, \"percent_precise\": 9.6, \"resets_at\": \"2030-01-14T09:00:00.000000+00:00\",
+   \"scope\": {\"model\": {\"id\": null, \"display_name\": \"Fable\"}, \"surface\": null}}
+ ],
+ \"meter\": {\"show_from\": 70.0, \"warning\": 75.0, \"critical\": 90.0}
+}"
+
+priv fn ok(body: str) -> Result<usage.Response, str> { .Ok(usage.Response { status: 200, body: body.clone() }) }
+
+priv fn status(code: u64) -> Result<usage.Response, str> { .Ok(usage.Response { status: code, body: "" }) }
+
+priv fn claude() -> usage.Report { usage.Report.new("claude", "Claude Code", "Claude", noon()) }
+
+priv fn opencode() -> usage.Report { usage.Report.new("opencode", "OpenCode", "OpenCode", noon()) }
+
+priv fn limit(window: usage.Window, percent: f64, resets_in: i64) -> usage.Limit {
+    let seconds: i64 = match window { .FiveHour => 5 * 3600, .Weekly => 7 * 86400, .Monthly => 31 * 86400 }
+    let label = match window { .FiveHour => "5-hour", .Weekly => "Weekly", .Monthly => "Monthly" }
+    usage.Limit { id: label.clone(), label, window, percent: .Some(percent), resets_at: .Some(noon().plus(resets_in)), window_seconds: seconds }
+}
+
+priv fn good_claude() -> usage.Report {
+    let r = claude()
+    r.plan = "Pro"
+    r.limits.items.push(limit(.FiveHour, 41.0, HOUR))
+    r.resets = .Some(usage.Resets { eligible: true })
+    r
+}
+
+priv fn poller(cache: str) -> usage.Poller { usage.Poller.new(.Real, 3 * MINUTE, cache, noon()) }
+
+// ---- Claude ----
+
+priv fn write_login(expires_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$HOME/.claude")?
+    let login = "{\"claudeAiOauth\":{\"accessToken\":\"tok-123\",\"expiresAt\":$expires_ms,\"rateLimitTier\":\"default_claude_pro\",\"subscriptionType\":\"pro\"}}"
+    std.sys.Fs.write("$HOME/.claude/.credentials.json", std.bytes.of_str(login))?
+}
+
+test "claude: the request carries the token and names itself as Claude Code" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_login(0)?
+        let (r, requests) = usage.start_claude(HOME, usage.Backoff {})
+        assert r.plan == "Pro"
+        assert requests.len() == 1
+        let config = requests[0].curl_config()
+        assert config.contains("header = \"Authorization: Bearer tok-123\"")
+        assert config.contains("header = \"User-Agent: claude-cli/")
+    }
+}
+
+test "claude: no request with an expired login, during a back-off, or without a login" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (missing, none) = usage.start_claude(HOME, usage.Backoff {})
+        assert missing.status is .NotInstalled && none.is_empty()
+
+        std.sys.Fs.make_dir_all("$HOME/.claude")?
+        let (signed_out, none) = usage.start_claude(HOME, usage.Backoff {})
+        assert signed_out.status is .Unconfigured && signed_out.message != "" && none.is_empty()
+
+        write_login(0)?
+        let later = usage.Backoff { backoff_until: usage.Time.now().plus(HOUR), rate_limited: 1 }
+        let (waiting, none) = usage.start_claude(HOME, later)
+        assert waiting.status is .Error && none.is_empty()
+    }
+}
+
+test "claude: reads limits, resets and thresholds" {
+    provide { std.sys.Clock.Fixed } {
+        let b = usage.Backoff { rate_limited: 3 }
+        let r = usage.apply_claude(claude(), ok(CLAUDE_ANSWER), mut b, noon())
+        assert r.status is .Ok
+        assert b.rate_limited == 0
+        assert [l.id.clone() for l in r.limits.items] == ["session", "weekly_all", "weekly_scoped:Fable"]
+        assert [l.label.clone() for l in r.limits.items] == ["5-hour", "Weekly", "Fable"]
+        assert [l.percent ?? 0.0 for l in r.limits.items] == [41.2, 12.4, 9.6]
+        assert [l.window_seconds for l in r.limits.items] == [18000, 604800, 604800]
+        assert r.limits.items[0].resets_at == .Some(usage.Time.parse("2030-01-07T13:00:00Z"))
+        let c = r.resets ?? usage.Resets {}
+        assert c.eligible && c.grants.items.len() == 1 && c.grants.items[0].left == 0
+        assert c.grants.items[0].ends_at is .Some(_)
+        assert r.meter == usage.Meter { warning: 75.0, critical: 90.0 }
+    }
+}
+
+test "claude: a rate limit waits longer every time" {
+    let b = usage.Backoff {}
+    let waits: Vec<i64> = []
+    for _ in 0..6 {
+        b.hit(0, noon())
+        waits.push((b.backoff_until.ns - noon().ns) / MINUTE)
+    }
+    assert waits == [2, 4, 8, 16, 30, 30]
+    // The server may ask for more.
+    let asked = usage.Backoff {}
+    asked.hit(600, noon())
+    assert asked.backoff_until == noon().plus(10 * MINUTE)
+}
+
+test "claude: errors say what to do" {
+    provide { std.sys.Clock.Fixed } {
+        let b = usage.Backoff {}
+        assert usage.apply_claude(claude(), status(401), mut b, noon()).message.contains("Open Claude Code")
+        assert usage.apply_claude(claude(), status(500), mut b, noon()).message.contains("HTTP 500")
+        assert usage.apply_claude(claude(), ok("<html>"), mut b, noon()).status is .Error
+        assert b.rate_limited == 0
+        assert usage.apply_claude(claude(), status(429), mut b, noon()).message.contains("Rate limited")
+        assert b.rate_limited == 1
+    }
+}
+
+test "claude: plan names and versions" {
+    assert usage.plan_name("default_claude_max_5x", "max") == "Max 5x"
+    assert usage.plan_name("default_claude_max_20x", "max") == "Max 20x"
+    assert usage.plan_name("default_claude_pro", "max") == "Pro"
+    assert usage.plan_name("", "max") == "Max"
+    assert usage.newest_version(["2.1.9", "2.1.40", "2.0.99", "latest"]) == "2.1.40"
+}
+
+// ---- OpenCode ----
+
+priv const BILLING: str = "{\"billingMode\":\"prepaid\",\"balanceMicroCents\":\"1240000000\",\"availableMicroCents\":\"1240000000\"}"
+
+priv fn go_answer(rolling: str, percent: i64) -> str {
+    "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":$percent,\"resetsAt\":\"$rolling\"},\"weekly\":{\"status\":\"rate-limited\",\"percent\":100,\"resetsAt\":\"2030-01-14T00:00:00.000Z\"},\"monthly\":{\"status\":\"ok\",\"percent\":42,\"resetsAt\":\"2030-02-05T09:30:00.000Z\"}}}"
+}
+
+test "opencode: reads limits and the balance" {
+    let r = usage.apply_opencode(opencode(), ok(go_answer("2030-01-10T14:00:00Z", 20)), ok(BILLING), [], noon())
+    assert r.status is .Ok && r.plan == "Go"
+    assert [l.percent ?? 0.0 for l in r.limits.items] == [20.0, 100.0, 42.0]
+    assert r.limits.items[0].resets_at is .Some(_) && r.limits.items[0].note == ""
+    // From the billing date a month earlier.
+    assert r.limits.items[2].window_seconds == 31 * 86400
+    assert r.balances.items == [usage.Balance { label: "Zen", amount: 12.4, currency: "USD" }]
+}
+
+test "opencode: a 5-hour window that hasn't started has no reset time" {
+    let r = usage.apply_opencode(opencode(), ok(go_answer("2030-01-10T17:00:20Z", 0)), ok(BILLING), [], noon())
+    assert r.limits.items[0].resets_at is .None
+    assert r.limits.items[0].note == "not started"
+}
+
+test "opencode: no Go plan still shows the balance, and a failed balance keeps the last one" {
+    let r = usage.apply_opencode(opencode(), status(403), ok("{\"availableMicroCents\":\"100000000\"}"), [], noon())
+    assert r.status is .Ok && r.limits.items.is_empty() && r.message != ""
+    assert r.balances.items.len() == 1
+    let kept = usage.apply_opencode(opencode(), status(403), status(500), r.balances.items, noon())
+    assert kept.balances.items == r.balances.items
+}
+
+/// An opencode.db with these credential rows, made with the sqlite3 command the app uses.
+priv fn make_db(dir: str, value: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let db = "$dir/opencode.db"
+    let cmd = std.sys.command("sqlite3")
+    let row = if value == "" { "" } else {
+        "INSERT INTO credential (integration_id, active, value) VALUES ('opencode', 0, '{\"access\":\"old\"}'), ('opencode', 1, '$value');"
+    }
+    cmd.args = [db.clone(), "CREATE TABLE credential (id INTEGER PRIMARY KEY, integration_id TEXT, active INTEGER, value TEXT); $row"]
+    let _ = std.sys.Process.run(cmd)?
+    db
+}
+
+test "opencode: reads the active sign-in from the database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        std.test.with_temp_dir("usage-stats") { dir =>
+            let (missing, none) = usage.start_opencode("$dir/opencode.db")
+            assert missing.status is .NotInstalled && none.is_empty()
+
+            let db = make_db(dir, "{\"access\":\"oc-tok\",\"expires\":0,\"metadata\":{\"orgID\":\"wrk_test\"}}")?
+            let (r, requests) = usage.start_opencode(db)
+            assert r.link == "https://opencode.ai/console/wrk_test/go"
+            assert requests.len() == 2
+            for q in requests { assert q.curl_config().contains("Authorization: Bearer oc-tok") }
+        }?
+    }
+}
+
+// ---- When to read, and the cache ----
+
+test "poller: no read during a back-off or right after a read" {
+    let p = poller("")
+    p.slots[0].backoff.backoff_until = noon().plus(10 * MINUTE)
+    p.store(opencode(), noon())
+    assert p.older_than(usage.MANUAL_GAP, noon()).is_empty()
+    // A minute later OpenCode may be read again, Claude still waits.
+    assert p.older_than(usage.MANUAL_GAP, noon().plus(MINUTE)) == [1]
+    p.store(claude(), noon())
+    assert p.slots[0].at.next == noon().plus(10 * MINUTE)
+    assert p.slots[1].at.next == noon().plus(3 * MINUTE)
+}
+
+test "poller: a failed read keeps the last numbers and their time" {
+    let p = poller("")
+    p.store(good_claude(), noon())
+    for bad in [usage.Status.Error, usage.Status.Error, usage.Status.Unconfigured] {
+        let failed = usage.Report.new("claude", "Claude Code", "Claude", noon().plus(HOUR)).with(bad, "Rate limited")
+        p.store(move failed, noon().plus(HOUR))
+        let r = p.snapshot().reports[0].clone()
+        assert r.status == bad && r.message == "Rate limited" && r.stale()
+        assert r.limits.items.len() == 1 && r.plan == "Pro" && r.resets is .Some(_)
+        assert r.updated_at == noon()
+    }
+}
+
+test "poller: a restart keeps the schedule, the numbers and the back-off" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let first = poller("/cache/state.json")
+        first.slots[0].backoff = usage.Backoff { backoff_until: noon().plus(20 * MINUTE), rate_limited: 4 }
+        first.store(good_claude(), noon())
+        first.save()
+
+        let again = poller("/cache/state.json")
+        again.merge(usage.read_cache(again.cache), noon().plus(MINUTE))
+        assert again.slots[0].backoff == first.slots[0].backoff
+        assert again.slots[0].at.next == noon().plus(20 * MINUTE)
+        assert again.snapshot().reports.len() == 1
+
+        // After the interval, a service without a back-off is due at once.
+        first.store(opencode(), noon())
+        first.save()
+        again.merge(usage.read_cache(again.cache), noon().plus(10 * MINUTE))
+        assert again.older_than(3 * MINUTE, noon().plus(10 * MINUTE)) == [1]
+    }
+}
+
+test "poller: a newer read by another process stays in the cache" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let app = poller("/cache/state.json")
+        let cli = poller("/cache/state.json")
+        app.store(claude(), noon())
+        cli.store(good_claude(), noon().plus(MINUTE))
+        cli.save()
+        app.save()
+        let kept = usage.read_cache("/cache/state.json")
+        assert kept.providers.get("claude")?.schedule.last_attempt == noon().plus(MINUTE)
+    }
+}
+
+test "poller: a service that isn't installed is left out" {
+    let p = poller("")
+    assert !p.snapshot().checked
+    p.store(good_claude(), noon())
+    p.store(opencode().with(.NotInstalled, ""), noon())
+    let s = p.snapshot()
+    assert s.checked && [r.id.clone() for r in s.reports] == ["claude"]
+}
+
+test "limits: a passed weekly or monthly reset rolls on, a 5-hour one stays" {
+    let passed = -HOUR
+    assert limit(.Weekly, 1.0, passed).next_reset(noon()) == .Some(noon().plus(7 * 24 * HOUR - HOUR))
+    assert limit(.Monthly, 1.0, passed).next_reset(noon()) == .Some(usage.Time.parse("2030-02-10T11:00:00Z"))
+    assert limit(.FiveHour, 1.0, passed).next_reset(noon()) == .Some(noon().plus(passed))
+}
+
+test "limits: levels" {
+    let m = usage.Meter {}
+    assert [m.level(p) for p in [0.0f64, 74.9, 75.0, 90.0, 120.0]]
+        == [usage.Level.Normal, usage.Level.Normal, usage.Level.Warning, usage.Level.Critical, usage.Level.Critical]
+}
+
+// ---- Settings ----
+
+test "settings: a broken file gives the defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/usage-stats")?
+        std.sys.Fs.write("/config/usage-stats/config.json", std.bytes.of_str("{\"settings\":{\"refreshMinutes\":0,"))?
+        assert usage.Config.load().settings.refresh_minutes == 3
+        std.sys.Fs.write("/config/usage-stats/config.json", std.bytes.of_str("{\"settings\":{\"refreshMinutes\":7}}"))?
+        assert usage.Config.load().settings.refresh_minutes == 7
+    }
+}
+
+test "settings: the refresh interval stays in range" {
+    assert usage.Settings { refresh_minutes: 0 }.normal().refresh_minutes == 3
+    assert usage.Settings { refresh_minutes: -4 }.normal().refresh_minutes == 1
+    assert usage.Settings { refresh_minutes: 500 }.normal().refresh_minutes == 60
+}
+
+// ---- Command line ----
+
+test "cli: arguments" {
+    assert usage.parse_args([]) is .App { autostarted: false }
+    assert usage.parse_args(["--autostart"]) is .App { autostarted: true }
+    assert usage.parse_args(["status", "--nope"]) is .Wrong { .. }
+    assert usage.parse_args(["frob"]) is .Wrong { .. }
+    assert usage.parse_args(["status", "--help"]) is .Help
+    assert usage.parse_args(["status", "--json", "--max-age", "10m"]) is .Status { json: true, cached: false, max_age: .Some(600000000000) }
+}
+
+test "cli: text shows old numbers with their age and the next weekly reset" {
+    provide { std.sys.Clock.Fixed } {
+        let r = good_claude()
+        r.limits.items.push(limit(.Weekly, 6.0, -HOUR))
+        let s = usage.Snapshot { reports: [r.with(.Error, "Rate limited")], checked: true }
+        let text = usage.status_text(usage.CliSnapshot.of(s, noon()), true)
+        assert text.contains("as of") && text.contains("Rate limited")
+        assert text.contains("(in 6d 23h)")
+    }
+}
+
+test "money and time texts" {
+    assert usage.money(12.4, "USD", false) == "$$12.40"
+    assert usage.money(-1.0, "USD", false) == "-$$1.00"
+    assert usage.money(3.0, "EUR", false) == "3.00 EUR"
+    assert usage.money(1234.5, "USD", true) == "$$1,234.50"
+    assert usage.parse_duration("1h30m") == .Some(90 * MINUTE)
+    assert usage.parse_duration("ten") is .None
+}
+
+test "curl: splits the answer from the status line" {
+    let r = usage.parse_curl("{\"a\":1}\n429 600") ?? usage.Response { status: 0, body: "" }
+    assert r.status == 429 && r.retry_after == 600 && r.body == "{\"a\":1}"
+    assert usage.parse_curl("") is .None
+}
+
+// ---- Tray ----
+
+test "tray: tooltip" {
+    provide { std.sys.Clock.Fixed } {
+        let oc = opencode()
+        oc.limits.items.push(usage.Limit { id: "rolling", label: "5-hour", window: .FiveHour, percent: .Some(0.0), note: "not started" })
+        let c = good_claude()
+        let s = usage.Snapshot { reports: [c.clone(), oc.clone()] }
+        assert usage.tray_tooltip(s) == "Claude 41%, resets ${usage.clock(noon().plus(HOUR))}\nOpenCode 0%, not started"
+        let failed = usage.Snapshot { reports: [claude().with(.Error, ""), oc.with(.Error, "")] }
+        assert usage.tray_tooltip(failed) == "Claude: no data\nOpenCode 0%, not started (as of ${usage.clock(noon())})"
+        assert usage.tray_tooltip(usage.Snapshot { reports: [opencode().with(.Unconfigured, "")], checked: true }) == "OpenCode: not signed in"
+        assert usage.tray_tooltip(usage.Snapshot { checked: true }) == "Neither Claude Code nor OpenCode found"
+    }
+}
+
+test "tray: rings" {
+    let c = claude()
+    c.limits.items.push(limit(.FiveHour, 80.0, HOUR))
+    c.set_levels()
+    let oc = opencode()
+    oc.limits.items.push(limit(.Weekly, 10.0, HOUR))
+    let (outer, inner) = usage.tray_rings(usage.Snapshot { reports: [c.clone(), oc] })
+    assert outer == usage.Ring.Filled { part: 0.8, level: .Warning }
+    assert inner == usage.Ring.NoData
+    let (_, gone) = usage.tray_rings(usage.Snapshot { reports: [c], checked: true })
+    assert gone == usage.Ring.Hidden
+}
+
+// ---- Window ----
+
+priv fn app(settings: usage.Settings) -> usage.App { usage.App.new(usage.Config { path: "", settings }, noon()) }
+
+test "window: the height follows the content until the user resizes it, per layout" {
+    provide { std.sys.Clock.Live } {
+        let a = app(usage.Settings {})
+        a.fit(246.2)
+        assert a.size == usage.Size { w: 360, h: 247 }
+        // Right after the app sets a size, the window may still report an older one.
+        a.size_set_at = usage.Time.now()
+        a.update(.Resized { w: 420.0, h: 300.0 })
+        assert a.size == usage.Size { w: 360, h: 247 }
+        a.size_set_at = usage.Time {}
+        a.update(.Resized { w: 420.0, h: 300.0 })
+        a.fit(100.0)
+        assert a.size == usage.Size { w: 420, h: 300 }
+        a.update(.Compact { on: true })
+        a.fit(58.0)
+        assert a.size == usage.Size { w: 300, h: 58 }
+        a.update(.Compact { on: false })
+        assert a.size == usage.Size { w: 420, h: 300 }
+        a.reset_size()
+        a.fit(246.2)
+        assert a.size == usage.Size { w: 360, h: 247 }
+    }
+}
+
+test "window: a tray switch isn't undone by saving an open settings form" {
+    provide { std.sys.Clock.Live } {
+        let a = app(usage.Settings {})
+        a.update(.TogglePage)
+        a.update(.Minutes { text: "1x2" })
+        a.flip_setting(.OnTop)
+        a.update(.Save)
+        assert !a.config.settings.always_on_top
+        assert a.config.settings.refresh_minutes == 12
+        assert !a.in_settings
+    }
+}
+
+test "window: the pace tick and its tooltip" {
+    provide { std.sys.Clock.Fixed } {
+        let r = good_claude()
+        r.limits.items[0] = limit(.FiveHour, 90.0, 150 * MINUTE)
+        r.set_levels()
+        let s = usage.Screen.of(usage.Snapshot { reports: [r], checked: true }, "", noon())
+        let l = s.cards[0].lines[0]
+        assert l.passed == .Some(0.5) && l.when == "2h 30m" && l.level == usage.Level.Critical
+        assert l.tip.starts_with("50% of this window has passed. You're using it faster than it refills.")
+        assert s.compact.len() == 1 && s.compact[0].label == "Claude"
+    }
+}

@@ -15,7 +15,7 @@ pub enum Ring {
 @derive(Copy)
 priv struct Ink { priv r: f64, priv g: f64, priv b: f64, priv a: f64 }
 
-// The app's colours, see theme.blood.
+// The app's colours, see view.blood.
 priv const TRACK: Ink = Ink { r: 161.0, g: 169.0, b: 177.0, a: 0.44 }
 
 priv fn level_ink(l: usage.Level) -> Ink {
