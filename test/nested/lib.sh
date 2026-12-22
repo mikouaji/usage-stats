@@ -17,7 +17,7 @@ for (const w of workspace.windowList()) {
   const f = w.frameGeometry;
   print("INSPECT $1 desk=" + workspace.currentDesktop.name + " all=" + w.onAllDesktops +
         " on=" + w.desktops.map(d => d.name).join("+") + " above=" + w.keepAbove +
-        " skipTaskbar=" + w.skipTaskbar + " x=" + f.x + " y=" + f.y + " w=" + f.width + " h=" + f.height);
+        " skipTaskbar=" + w.skipTaskbar + " skipSwitcher=" + w.skipSwitcher + " x=" + f.x + " y=" + f.y + " w=" + f.width + " h=" + f.height);
 }
 if (n === 0) print("INSPECT $1 none");
 EOF

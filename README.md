@@ -157,9 +157,9 @@ Anthropic rate-limits the usage endpoint per account, and answers `429` with `Re
 
 The app is a native Wayland client, so it scales correctly on every monitor. A Wayland client can't keep itself above
 other windows, pin itself to desktops or place itself, so `internal/wm/kwin.go` asks KWin: it loads a one-shot KWin
-script over D-Bus that sets keep-above, skip-taskbar, the desktops and the position, and reports the window geometry
-back to the app over D-Bus. Wayland doesn't tell a client when it moves, so the position is read back on every
-refresh, on hide and on quit.
+script over D-Bus that sets keep-above, skip-taskbar, skip-switcher (Alt+Tab), the desktops and the position, and
+reports the window geometry back to the app over D-Bus. Wayland doesn't tell a client when it moves, so the position is
+read back on every refresh, on hide and on quit.
 
 ## Appearance
 

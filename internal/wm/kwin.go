@@ -1,7 +1,7 @@
 // Package wm sets window state that a Wayland client can't set itself: keep
-// above, skip taskbar, virtual desktops and the position. It loads one-shot
-// KWin scripts over D-Bus. Each script reports the window's geometry and
-// desktops back to this process over D-Bus.
+// above, skip taskbar and Alt+Tab, virtual desktops and the position. It loads
+// one-shot KWin scripts over D-Bus. Each script reports the window's geometry
+// and desktops back to this process over D-Bus.
 package wm
 
 import (
@@ -34,7 +34,7 @@ type Rect struct {
 
 // Options says what a script changes. The zero value only reads the state.
 type Options struct {
-	// Apply sets keep above, skip taskbar and the desktops.
+	// Apply sets keep above, skip taskbar, pager and Alt+Tab, and the desktops.
 	Apply       bool
 	Above       bool
 	AllDesktops bool
@@ -121,6 +121,7 @@ for (const w of workspace.windowList()) {
     w.keepAbove = opts.above;
     w.skipTaskbar = true;
     w.skipPager = true;
+    w.skipSwitcher = true;
     if (opts.all) {
       w.onAllDesktops = true;
     } else {
