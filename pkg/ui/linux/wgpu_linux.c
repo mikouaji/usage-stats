@@ -103,6 +103,7 @@ struct UiGpu {
     WGPUCompositeAlphaMode alpha_mode;
     bool                surface_ok;
     bool                surface_configured;
+    UiSurface           window;
     bool                headless;
     uint32_t            width_pt, height_pt;
     uint32_t            px_w, px_h;
@@ -306,6 +307,8 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     return true;
 }
 
+static bool create_surface(UiGpu *g);
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
@@ -325,6 +328,7 @@ static bool configure_targets(UiGpu *g) {
         return g->target_view != NULL;
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
+    if (!g->surface && !create_surface(g)) return false;
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
@@ -446,6 +450,29 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
+// usage-stats patch: a function of its own, because a hidden window gives its surface back.
+static bool create_surface(UiGpu *g) {
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+    WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
+    const UiSurface *w = &g->window;
+    if (w->kind == UI_SURFACE_WAYLAND && w->display && w->wl_surface) {
+        wl.display = w->display;
+        wl.surface = w->wl_surface;
+        sd.nextInChain = &wl.chain;
+    } else if (w->kind == UI_SURFACE_XCB && w->display && w->xcb_window != 0u) {
+        xcb.connection = w->display;
+        xcb.window = w->xcb_window;
+        sd.nextInChain = &xcb.chain;
+    } else {
+        fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)w->kind);
+        return false;
+    }
+    g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
+    if (!g->surface) fprintf(stderr, "ui wgpu: no surface for the window\n");
+    return g->surface != NULL;
+}
+
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
@@ -470,29 +497,10 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     }
     g->instance = wgpuCreateInstance(&idesc);
     if (!g->instance) { free(g); return NULL; }
-    if (!g->headless) {
-        WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-        WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
-        WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
-        if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
-            wl.display = surf->display;
-            wl.surface = surf->wl_surface;
-            sd.nextInChain = &wl.chain;
-        } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
-            xcb.connection = surf->display;
-            xcb.window = surf->xcb_window;
-            sd.nextInChain = &xcb.chain;
-        } else {
-            fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
-            ui_gpu_destroy(g);
-            return NULL;
-        }
-        g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
-        if (!g->surface) {
-            fprintf(stderr, "ui wgpu: no surface for the window\n");
-            ui_gpu_destroy(g);
-            return NULL;
-        }
+    if (surf) g->window = *surf;
+    if (!g->headless && !create_surface(g)) {
+        ui_gpu_destroy(g);
+        return NULL;
     }
 
     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
@@ -1440,6 +1448,17 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
     return ok;
 }
 
+void ui_gpu_release_surface(UiGpu *g) {
+    if (!g || !g->surface || !g->surface_configured) return;
+    wgpuDevicePoll(g->device, true, NULL);
+    // Unconfiguring isn't enough: wgpu-native keeps the EGL surface then.
+    wgpuSurfaceUnconfigure(g->surface);
+    wgpuSurfaceRelease(g->surface);
+    g->surface = NULL;
+    g->surface_configured = false;
+    g->surface_ok = false;
+}
+
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     // Let every submitted frame finish before its buffers and textures go away.
@@ -1491,6 +1510,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     errno = ENOSYS;
     return NULL;
 }
+
+void ui_gpu_release_surface(UiGpu *g) { (void)g; }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;

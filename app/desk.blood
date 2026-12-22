@@ -168,6 +168,8 @@ pub fn Desk.try_place(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host,
         o.move_to = true
         o.x = x
         o.y = y
+        o.w = a.size.w
+        o.h = a.size.h
     }
     let problem = ""
     let placed = try { d.kwin(o)? } catch {

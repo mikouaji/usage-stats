@@ -88,13 +88,14 @@ needs { std.sys.Host, std.os.Libc, Socket, Children, Host, ui.WindowHost } {
             a.actions.retain({ one => one != .Grab })
             let _ = Host.start_move(r.window_handle(ui.app.MAIN))
         }
+        // Before the turn, so a window that is just shown is placed with its final size.
+        let compact = a.is_compact()
+        if r.rect_of(ui.app.MAIN, usage.content_id(compact)) is .Some(box) { a.fit(box.h + usage.chrome_height(compact)) }
         d.turn(mut a)
         if (try std.sys.Signals.try_recv(stop)) is .Ok(.Some(_)) {
             d.save_position(mut a)
             break
         }
-        let compact = a.is_compact()
-        if r.rect_of(ui.app.MAIN, usage.content_id(compact)) is .Some(box) { a.fit(box.h + usage.chrome_height(compact)) }
         if a.changes != seen {
             seen = a.changes
             settling = 2

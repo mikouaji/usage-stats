@@ -18,6 +18,9 @@ pub struct Placing {
     pub move_to: bool = false
     pub x: i64 = 0
     pub y: i64 = 0
+    /// The size the window is getting. KWin may still have the one before it, and a move sets both.
+    pub w: i64 = 0
+    pub h: i64 = 0
 }
 
 /// What KWin says about the window.
@@ -55,13 +58,12 @@ priv const SCRIPT: str = """
       }
       if (opts.move_to) {
         // Only to a place that is on a connected screen (monitors change).
-        const f = w.frameGeometry;
         const onScreen = workspace.screens.some(s => {
           const g = s.geometry;
           return opts.x + 40 > g.x && opts.x < g.x + g.width - 40 &&
                  opts.y >= g.y && opts.y < g.y + g.height - 20;
         });
-        if (onScreen) w.frameGeometry = {x: opts.x, y: opts.y, width: f.width, height: f.height};
+        if (onScreen) w.frameGeometry = {x: opts.x, y: opts.y, width: opts.w, height: opts.h};
       }
       const f = w.frameGeometry;
       found = {found: true, x: Math.round(f.x), y: Math.round(f.y),

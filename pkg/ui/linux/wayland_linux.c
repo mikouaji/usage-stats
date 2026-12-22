@@ -1103,6 +1103,9 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
     if (!ui_shell_core_is_visible(&s->core)) {
         wayland_drop_frame(s);
+        // usage-stats patch: OpenGL waits until the last frame was shown before it presents the next
+        // one. A frame hidden before that is never shown, so the next show would hang.
+        ui_gpu_release_surface(s->gpu);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }

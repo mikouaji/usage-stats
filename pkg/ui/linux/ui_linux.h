@@ -232,6 +232,8 @@ UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);
 void     ui_gpu_destroy(UiGpu *g);
+// usage-stats patch: lets go of the window's surface while it is hidden. The next frame makes a new one.
+void     ui_gpu_release_surface(UiGpu *g);
 
 #ifdef __cplusplus
 }
