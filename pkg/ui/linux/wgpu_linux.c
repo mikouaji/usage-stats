@@ -457,6 +457,17 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    // usage-stats patch: OpenGL on Wayland. The Vulkan backend reserves 192 MB of GPU memory in its
+    // first blocks, OpenGL about 55 MB in all, and wgpu-native can't set the block size.
+    bool gl = surf && surf->kind == UI_SURFACE_WAYLAND;
+    WGPUInstanceExtras extras = {0};
+    if (gl) {
+        extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+        extras.backends = WGPUInstanceBackend_GL;
+        extras.displayHandle.type = WGPUNativeDisplayHandleType_Wayland;
+        extras.displayHandle.data.wayland.display = surf->display;
+        idesc.nextInChain = &extras.chain;
+    }
     g->instance = wgpuCreateInstance(&idesc);
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
@@ -485,7 +496,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     }
 
     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    aopts.backendType = WGPUBackendType_Vulkan;
+    aopts.backendType = gl ? WGPUBackendType_OpenGLES : WGPUBackendType_Vulkan;
     aopts.compatibleSurface = g->surface;
     AdapterWait *aw = calloc(1, sizeof(*aw));
     if (!aw) { ui_gpu_destroy(g); return NULL; }

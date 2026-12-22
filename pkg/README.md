@@ -12,6 +12,8 @@ They are a copy instead of a `.Blood` dependency for two reasons:
   - mouse cursors
   - waking for a file descriptor (`blood_ui_watch_fd`). Without it `Shell.fd` polls every 4 ms.
   - the box of a drawn node (`Runner.rect_of`), so the window can follow its content's height
+  - OpenGL instead of Vulkan on Wayland, which takes about 55 MB of GPU memory instead of 210 MB
+  - the point where the pointer enters or leaves the window
   - wgpu-native linked from `pkg/ui/linux/lib` into the binary, not loaded from `/usr/local/lib`
 
 `tools/fetch-wgpu.sh` downloads wgpu-native, which isn't in git.
