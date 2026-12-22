@@ -1,0 +1,44 @@
+/// The XDG autostart entry. It exists while the app runs, so a session that ends with the app open
+/// starts it again at the next login. Quit in the tray menu removes it.
+namespace usage
+
+priv fn autostart_path() -> str needs { std.sys.Env } {
+    let dir = config_dir()
+    if dir == "" { "" } else { "$dir/autostart/usage-stats.desktop" }
+}
+
+pub fn autostart_entry(exe: str) -> str {
+    let quoted = exe.replace("\\", "\\\\").replace("\"", "\\\"")
+    """
+    [Desktop Entry]
+    Type=Application
+    Name=Usage Stats
+    Comment=Usage limits and resets for Claude Code and OpenCode
+    Exec="$quoted" --autostart
+    Icon=usage-stats
+    Terminal=false
+    X-GNOME-Autostart-enabled=true
+
+    """
+}
+
+pub fn enable_autostart() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path = autostart_path()
+    if path == "" { return }
+    try {
+        let exe = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, autostart_entry(exe))?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("usage-stats: autostart: $kind")
+        NotFound { .. } => ()
+    }
+}
+
+pub fn disable_autostart() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = autostart_path()
+    if path == "" { return }
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("usage-stats: autostart: $kind")
+    }
+}

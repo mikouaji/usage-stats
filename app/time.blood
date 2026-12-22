@@ -1,0 +1,124 @@
+/// Moments, durations and how the app writes them.
+namespace usage
+
+pub const SECOND: i64 = 1000000000
+pub const MINUTE: i64 = 60000000000
+pub const HOUR: i64 = 3600000000000
+
+/// A moment as nanoseconds since 1970, `0` for "never". JSON holds it as RFC 3339, and "never" as
+/// the year 1, which is how the Go version of this app writes its cache.
+@derive(Copy, Eq, Show)
+pub struct Time { pub ns: i64 = 0 }
+
+pub fn Time.now() -> usage.Time needs { std.sys.Clock } { usage.Time { ns: std.time.wall_ns() } }
+
+pub fn Time.is_never(t: usage.Time) -> bool { t.ns == 0 }
+
+pub fn Time.plus(t: usage.Time, ns: i64) -> usage.Time { usage.Time { ns: t.ns + ns } }
+
+pub fn Time.later(a: usage.Time, b: usage.Time) -> usage.Time { if a.ns > b.ns { a } else { b } }
+
+/// Reads RFC 3339; "never" when the text isn't a time.
+pub fn Time.parse(s: str) -> usage.Time {
+    usage.Time { ns: try { std.time.parse_rfc3339(s)?.ns } catch { std.Malformed { .. } => 0 } }
+}
+
+pub fn Time.to_text(t: usage.Time) -> str {
+    if t.is_never() { return "0001-01-01T00:00:00Z" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns })
+}
+
+/// The same day and time a number of months later. A day the month lacks runs into the next one.
+pub fn Time.plus_months(t: usage.Time, months: i64) -> usage.Time {
+    let date = std.time.utc(std.time.Timestamp { ns: t.ns }).date
+    let first = std.time.Date { year: date.year, month: date.month, day: 1 }
+    let days = std.time.days_from_civil(std.time.add_months(first, months)) - std.time.days_from_civil(first)
+    t.plus(days * 24 * HOUR)
+}
+
+impl std.Json for usage.Time {
+    fn to_json(t: Self, mut out: [u8], mut at: u64) { std.Json.to_json(t.to_text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> usage.Time fails { std.json.Bad } {
+        std.Json.from_json_at<usage.Time>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> usage.Time fails { std.json.Bad } {
+        usage.Time.parse(std.Json.from_json_at<str>(bytes, mut at, depth)?)
+    }
+    fn absent() -> usage.Time fails { std.json.Bad } { usage.Time {} }
+}
+
+priv fn local(t: usage.Time) -> std.time.DateTime needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: t.ns }
+    try { std.time.local(at)? } catch { std.sys.IoError { .. } => std.time.utc(at) }
+}
+
+/// `14:59` in local time.
+pub fn clock(t: usage.Time) -> str needs { std.sys.Clock } {
+    let at = local(t).time
+    "${two(at.hour.to_i64())}:${two(at.minute.to_i64())}"
+}
+
+/// `2026-12-14` in local time.
+pub fn day(t: usage.Time) -> str needs { std.sys.Clock } { std.time.format_date(local(t).date) }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `3h 29m`, `6d 21h`, `12m` or `<1m`.
+pub fn span(seconds: i64) -> str {
+    let total = seconds / 60
+    let days = total / 1440
+    let hours = (total % 1440) / 60
+    let minutes = total % 60
+    if days > 0 && hours > 0 { return "${days}d ${hours}h" }
+    if days > 0 { return "${days}d" }
+    if hours > 0 && minutes > 0 { return "${hours}h ${minutes}m" }
+    if hours > 0 { return "${hours}h" }
+    if minutes > 0 { return "${minutes}m" }
+    "<1m"
+}
+
+/// A percentage without its fraction.
+pub fn whole(percent: f64) -> i64 { std.f64.floor(percent).to_i64() }
+
+/// Reads a duration the way Go writes one: `90s`, `5m`, `1h30m`, `1.5h`.
+pub fn parse_duration(text: str) -> Option<i64> {
+    if text == "0" { return .Some(0) }
+    let total: i64 = 0
+    let at: u64 = 0
+    if text.is_empty() { return .None }
+    while at < text.len() {
+        let start = at
+        while at < text.len() && (is_digit(text.byte(at)) || text.byte(at) == '.') { at += 1 }
+        if at == start { return .None }
+        let number = try { std.num.parse_f64(text[start..at])? } catch { std.Malformed { .. } => { return .None } }
+        let unit_at = at
+        while at < text.len() && !is_digit(text.byte(at)) && text.byte(at) != '.' { at += 1 }
+        let unit: view str = text[unit_at..at]
+        let size: i64 = if unit == "h" { HOUR } else if unit == "m" { MINUTE } else if unit == "s" { SECOND }
+            else if unit == "ms" { 1000000 } else if unit == "us" { 1000 } else if unit == "ns" { 1 }
+            else { return .None }
+        let part = number * size.to_f64()
+        if part > 9.0e17 || total > 900000000000000000 { return .None }
+        total += part.to_i64()
+    }
+    .Some(total)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `$12.40`, with thousands separated by commas when `group` is set.
+pub fn money(amount: f64, currency: str, group: bool) -> str {
+    let cents = std.f64.floor(std.f64.max(amount, -amount) * 100.0 + 0.5).to_i64()
+    let whole = "${cents / 100}"
+    if group {
+        let grouped = ""
+        for i in 0..whole.len() {
+            if i > 0 && (whole.len() - i) % 3 == 0 { grouped.push(",") }
+            grouped.push(whole[i..i + 1])
+        }
+        whole = grouped
+    }
+    let text = "$whole.${two(cents % 100)}"
+    let sign = if amount < 0.0 && cents > 0 { "-" } else { "" }
+    if currency == "" || std.text.lower(currency) == "usd" { "$sign$$$text" } else { "$sign$text $currency" }
+}

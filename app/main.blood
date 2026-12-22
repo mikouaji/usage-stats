@@ -1,0 +1,109 @@
+/// Starts the command line or the tray app, and runs the window's loop.
+namespace usage
+
+/// The part of the window's host that the ui library has no function for, see pkg/README.md.
+extern service Host {
+    fn start_move(window: u64) -> u64 = "blood_ui_start_move"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    match usage.parse_args(args) {
+        .Help => {
+            usage.say(usage.HELP)
+            0
+        }
+        .Wrong { why } => {
+            std.sys.Stdio.eprintln("$why\n\n${usage.HELP.trim_end()}")
+            2
+        }
+        .Status { json, cached, max_age } => usage.run_status(json, cached, max_age)
+        .App { autostarted } => provide { std.os.Libc, Socket, Children, Host, ui.WindowHost } { usage.run_app(autostarted) }
+    }
+}
+
+/// How often the times in the window are brought up to date.
+priv const CLOCK_EVERY: i64 = 15
+
+pub fn run_app(autostarted: bool) -> u8
+needs { std.sys.Host, std.os.Libc, Socket, Children, Host, ui.WindowHost } {
+    let config = usage.Config.load()
+    let d = usage.Desk.new(config, usage.Source.from_env(), usage.Time.now())
+    if !d.connect() { return 0 }
+    // The session ending, or `kill`: save the position first.
+    let stop = try { std.sys.Signals.open([.Term, .Int, .Hup])? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("usage-stats: signals: $kind")
+            return 1
+        }
+    }
+    defer { let _ = try stop.close() }
+    let stop_fd = if std.sys.Signals.poll_fd(stop) is .Some(fd) { fd.raw_fd() } else { -1 }
+
+    let a = usage.App.new(config, usage.Time.now())
+    usage.enable_autostart()
+    // Started at login: come back the way the last session left the window.
+    if !autostarted || !config.window.has_state || config.window.visible { d.show(mut a) }
+
+    let r = ui.app.Runner.open<ui.app.Main, usage.Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.font(usage.PLAIN, usage.FONT_NAME, 0)
+    r.font(usage.STRONG, usage.FONT_NAME, 2)
+    let seen: u64 = 0
+    // Turns to go until the window's content has settled after a change.
+    let settling: u64 = 0
+    d.turn(mut a)
+    while !d.quit {
+        let bus_fd = if d.bus is .Some(b) { b.fd } else { -1 }
+        let wait = usage.Time.now()
+        let read_in = std.num.max(d.poller.next().ns - wait.ns, 0)
+        let busy = d.reader != 0
+        let placing = !(d.placing is .None)
+        let on = r.next(mut a,
+            { (a: usage.App, mut sh: ui.app.Shell<ui.app.Main, usage.Msg>) -> () =>
+                sh.window_with(ui.app.MAIN, usage.APP_NAME, ui.app.WindowSpec { kind: .FloatingPanel {
+                    size: ui.app.Size { w: a.size.w.to_f32(), h: a.size.h.to_f32() }
+                    min: .Some(ui.app.Size { w: usage.MIN_WIDTH.to_f32(), h: usage.MIN_HEIGHT.to_f32() })
+                    focus: .Activating
+                    close: .Ask
+                    visible: a.visible
+                } })
+                sh.on_close(.Hide)
+                sh.on_change { i => .Resized { w: i.w, h: i.h } }
+                sh.fd(stop_fd, .Tick)
+                if bus_fd >= 0 { sh.fd(bus_fd, .Tick) }
+                if a.visible { sh.every("clock", std.time.seconds(CLOCK_EVERY), .Tick) }
+                if a.visible && a.snap.refreshing { sh.frame() }
+                if busy || a.save_size_at is .Some(_) { sh.every("busy", std.time.millis(60), .Tick) }
+                if placing { sh.every("place", std.time.nanos(usage.FIND_EVERY.to_u64()), .Tick) }
+                if a.tip is .Some(_) { sh.every("tip", std.time.nanos(usage.TIP_DELAY.to_u64()), .Tick) }
+                sh.every("read", std.time.nanos(std.num.max(read_in, SECOND).to_u64()), .Tick)
+            },
+            { (_id: ui.app.Main, a: usage.App, mut v: ui.View<usage.Msg>) -> () => usage.draw(a, mut v, usage.Time.now()) },
+            { (mut a: usage.App, move m: usage.Msg, mut _c: ui.Cmds<usage.Msg>) -> () => a.update(move m) })
+        if !on { break }
+        if a.actions.contains(.Grab) {
+            a.actions.retain({ one => one != .Grab })
+            let _ = Host.start_move(r.window_handle(ui.app.MAIN))
+        }
+        d.turn(mut a)
+        if (try std.sys.Signals.try_recv(stop)) is .Ok(.Some(_)) {
+            d.save_position(mut a)
+            break
+        }
+        let compact = a.is_compact()
+        if r.rect_of(ui.app.MAIN, usage.content_id(compact)) is .Some(box) { a.fit(box.h + usage.chrome_height(compact)) }
+        if a.changes != seen {
+            seen = a.changes
+            settling = 2
+            r.invalidate(ui.app.MAIN)
+        }
+        if settling > 0 {
+            settling -= 1
+            r.wake_now()
+        }
+    }
+    0
+}

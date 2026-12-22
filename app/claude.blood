@@ -1,0 +1,273 @@
+/// Claude Code subscription limits, from the endpoint behind the /usage command. The app reads the
+/// login token that Claude Code keeps in ~/.claude/.credentials.json and never refreshes it: a
+/// refresh rotates the token and could sign Claude Code out.
+///
+/// The endpoint is internal and undocumented, so its shape can change. See
+/// docs/research/claude-usage.md.
+namespace usage
+
+priv const CLAUDE_URL: str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+
+/// The back-off after a rate limit, kept in the cache file.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Backoff {
+    pub backoff_until: usage.Time = usage.Time {}
+    /// 429 answers in a row. Each one doubles the wait.
+    pub rate_limited: i64 = 0
+}
+
+/// Notes one more 429. The endpoint answers `Retry-After: 0`, so the wait grows on its own: 2, 4,
+/// 8, 16, then 30 minutes. Asking at a fixed pace could keep a sliding limit from ever clearing.
+pub fn Backoff.hit(mut b: usage.Backoff, retry_after: i64, now: usage.Time) {
+    b.rate_limited += 1
+    let minutes: i64 = 1
+    for _ in 0..std.num.min(b.rate_limited, 5) { minutes *= 2 }
+    let wait = std.num.max(std.num.min(minutes, 30) * MINUTE, retry_after * SECOND)
+    b.backoff_until = now.plus(wait)
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ClaudeLogin {
+    priv access_token: str = ""
+    priv expires_at: i64 = 0
+    priv rate_limit_tier: str = ""
+    priv subscription_type: str = ""
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ClaudeCredentials { priv claude_ai_oauth: ClaudeLogin = ClaudeLogin {} }
+
+@derive(std.Json)
+priv struct ClaudeWindow { priv utilization: Option<f64>, priv resets_at: Option<usage.Time> }
+
+@derive(std.Json)
+priv struct ClaudeName { priv display_name: Option<str> }
+
+@derive(std.Json)
+priv struct ClaudeScope { priv model: Option<ClaudeName>, priv surface: Option<ClaudeName> }
+
+@derive(std.Json)
+priv struct ClaudeLimit {
+    priv kind: str = ""
+    priv group: str = ""
+    priv percent: Option<f64>
+    priv percent_precise: Option<f64>
+    priv resets_at: Option<usage.Time>
+    priv scope: Option<ClaudeScope>
+}
+
+@derive(std.Json)
+priv struct ClaudeGrant {
+    priv id: str = ""
+    priv label: str = ""
+    priv resets_total: i64 = 0
+    priv resets_left: i64 = 0
+    priv ends_at: Option<usage.Time>
+    priv paused: bool = false
+    priv usable_now: bool = false
+    priv clears: usage.List<str>
+}
+
+@derive(std.Json)
+priv struct ClaudeResets {
+    priv eligible: bool = false
+    priv ineligible_reason: Option<str>
+    priv grants: usage.List<ClaudeGrant>
+    priv cooldown_until: Option<usage.Time>
+}
+
+@derive(std.Json)
+priv struct ClaudeMeter { priv warning: f64 = 0.0, priv critical: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct ClaudeUsage {
+    priv five_hour: Option<ClaudeWindow>
+    priv seven_day: Option<ClaudeWindow>
+    priv limits: usage.List<ClaudeLimit>
+    /// Manual limit resets.
+    priv cedar_ember: Option<ClaudeResets>
+    priv meter: Option<ClaudeMeter>
+}
+
+/// The report so far, and the request that completes it. No request means the report is final.
+/// `home` is the user's home directory.
+pub fn start_claude(home: str, backoff: usage.Backoff) -> (usage.Report, Vec<usage.Request>)
+needs { std.sys.Clock, std.sys.Fs } {
+    let now = usage.Time.now()
+    let r = usage.Report.new("claude", "Claude Code", "Claude", now)
+    r.link = "https://claude.ai/settings/usage"
+    if !(std.sys.Fs.exists("$home/.claude") ?? false) { return ((move r).with(.NotInstalled, ""), []) }
+    let login = read_claude_login(home)
+    if login is .None {
+        // Claude Code may be rewriting the file right now.
+        std.time.sleep(std.time.millis(300))
+        login = read_claude_login(home)
+    }
+    let .Some(l) = move login else {
+        return ((move r).with(.Unconfigured, "Sign in to Claude Code to see your limits."), [])
+    }
+    r.plan = plan_name(l.rate_limit_tier, l.subscription_type)
+    if l.expires_at > 0 && now.ns / 1000000 > l.expires_at {
+        return ((move r).with(.Error, "Your Claude Code login token expired. Open Claude Code and it renews the token."), [])
+    }
+    if now.ns < backoff.backoff_until.ns {
+        return ((move r).with(.Error, rate_limited_message(backoff.backoff_until)), [])
+    }
+    (move r, [usage.Request {
+        url: CLAUDE_URL
+        host: "Anthropic"
+        seconds: 15
+        headers: [
+            ("Authorization", "Bearer ${l.access_token}")
+            ("anthropic-beta", "oauth-2025-04-20")
+            ("Content-Type", "application/json")
+            // The server reports limit resets only to the Claude Code CLI, so this read names
+            // itself the way Claude Code does.
+            ("User-Agent", "claude-cli/${claude_version(home)} (external, cli)")
+        ]
+    }])
+}
+
+/// Fills in the report from the server's answer.
+pub fn apply_claude(
+    move r: usage.Report,
+    answer: Result<usage.Response, str>,
+    mut backoff: usage.Backoff,
+    now: usage.Time,
+) -> usage.Report needs { std.sys.Clock } {
+    let .Ok(resp) = answer else {
+        return (move r).with(.Error, if answer is .Err(e) { e.clone() } else { "" })
+    }
+    if resp.status == 401 {
+        return (move r).with(.Error, "Claude rejected the login token. Open Claude Code to renew it.")
+    }
+    if resp.status == 429 {
+        backoff.hit(resp.retry_after, now)
+        return (move r).with(.Error, rate_limited_message(backoff.backoff_until))
+    }
+    if resp.status >= 300 { return (move r).with(.Error, "Claude usage request failed with HTTP ${resp.status}.") }
+    backoff.rate_limited = 0
+    let u = try { std.json.decode<ClaudeUsage>(resp.body)? } catch {
+        std.json.Bad { .. } => {
+            return (move r).with(.Error, "Claude returned usage data this app can't read. The endpoint may have changed.")
+        }
+    }
+    if u.meter is .Some(m) && m.warning > 0.0 { r.meter = usage.Meter { warning: m.warning, critical: m.critical } }
+    r.limits = usage.List<usage.Limit> { items: claude_limits(u) }
+    if u.cedar_ember is .Some(c) { r.resets = .Some(claude_resets(c)) }
+    move r
+}
+
+pub fn rate_limited_message(until: usage.Time) -> str needs { std.sys.Clock } {
+    "Rate limited by Anthropic. Next try at ${usage.clock(until)}."
+}
+
+priv fn read_claude_login(home: str) -> Option<ClaudeLogin> needs { std.sys.Fs } {
+    let creds = try {
+        std.json.decode<ClaudeCredentials>(std.sys.Fs.read_text("$home/.claude/.credentials.json")?)?
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { return .None } }
+    if creds.claude_ai_oauth.access_token == "" { return .None }
+    .Some(creds.claude_ai_oauth.clone())
+}
+
+/// The newest Claude Code version on this machine.
+priv fn claude_version(home: str) -> str needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("$home/.local/share/claude/versions") ?? []
+    newest_version([e.name.clone() for e in entries])
+}
+
+pub fn newest_version(names: Vec<str>) -> str {
+    let best: Option<(u64, u64, u64)> = .None
+    for name in names {
+        let .Some(v) = version_parts(name) else { continue }
+        let newer = if best is .Some(b) {
+            v.0 > b.0 || (v.0 == b.0 && (v.1 > b.1 || (v.1 == b.1 && v.2 > b.2)))
+        } else { true }
+        if newer { best = .Some(v) }
+    }
+    if best is .Some(b) { "${b.0}.${b.1}.${b.2}" } else { "2.1.332" }
+}
+
+priv fn version_parts(name: str) -> Option<(u64, u64, u64)> {
+    let parts = name.split(".")
+    if parts.len() != 3 { return .None }
+    try {
+        .Some((std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?, std.num.parse_u64(parts[2])?))
+    } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn claude_limits(u: ClaudeUsage) -> Vec<usage.Limit> {
+    let out: Vec<usage.Limit> = []
+    for l in u.limits.items {
+        let label = if l.kind == "session" { "5-hour" } else if l.kind == "weekly_all" { "Weekly" } else { scope_name(l) }
+        let known = l.kind == "session" || l.kind == "weekly_all"
+        let five_hour = l.group == "session"
+        out.push(usage.Limit {
+            id: if known { l.kind.clone() } else { "${l.kind}:$label" }
+            label
+            window: if five_hour { .FiveHour } else { .Weekly }
+            percent: if l.percent_precise is .Some(p) { .Some(p) } else { l.percent }
+            resets_at: known_time(l.resets_at)
+            window_seconds: if five_hour { 5 * 3600 } else if l.group == "weekly" { 7 * 24 * 3600 } else { 0 }
+        })
+    }
+    if !out.is_empty() { return out }
+    // An older response shape, without the list of limits.
+    if u.five_hour is .Some(w) && w.utilization is .Some(p) {
+        out.push(usage.Limit { id: "session", label: "5-hour", window: .FiveHour, percent: .Some(p), resets_at: known_time(w.resets_at), window_seconds: 5 * 3600 })
+    }
+    if u.seven_day is .Some(w) && w.utilization is .Some(p) {
+        out.push(usage.Limit { id: "weekly_all", label: "Weekly", window: .Weekly, percent: .Some(p), resets_at: known_time(w.resets_at), window_seconds: 7 * 24 * 3600 })
+    }
+    out
+}
+
+/// None for a time that couldn't be read.
+pub fn known_time(t: Option<usage.Time>) -> Option<usage.Time> {
+    if t is .Some(at) && !at.is_never() { .Some(at) } else { .None }
+}
+
+/// The model or feature a limit is for, such as "Fable".
+priv fn scope_name(l: ClaudeLimit) -> str {
+    if l.scope is .Some(s) {
+        if s.model is .Some(m) && m.display_name is .Some(name) { return name.clone() }
+        if s.surface is .Some(f) && f.display_name is .Some(name) { return name.clone() }
+    }
+    l.kind.replace("_", " ")
+}
+
+priv fn claude_resets(c: ClaudeResets) -> usage.Resets {
+    let grants: Vec<usage.Grant> = []
+    for g in c.grants.items {
+        grants.push(usage.Grant {
+            id: g.id.clone()
+            label: g.label.clone()
+            left: g.resets_left
+            total: g.resets_total
+            ends_at: known_time(g.ends_at)
+            usable_now: g.usable_now
+            paused: g.paused
+            clears: g.clears.clone()
+        })
+    }
+    usage.Resets {
+        eligible: c.eligible
+        reason: if c.ineligible_reason is .Some(why) { why.clone() } else { "" }
+        grants: usage.List<usage.Grant> { items: move grants }
+        cooldown_until: known_time(c.cooldown_until)
+    }
+}
+
+/// Turns `default_claude_max_5x` into `Max 5x`.
+pub fn plan_name(tier: str, subscription: str) -> str {
+    let t = without_prefix(without_prefix(tier, "default_"), "claude_")
+    if t.starts_with("max_") { return "Max ${without_prefix(t, "max_")}" }
+    if t == "pro" { return "Pro" }
+    if t != "" { return t.replace("_", " ") }
+    if subscription == "" { return "" }
+    "${std.text.upper(subscription[0..1])}${subscription[1..subscription.len()]}"
+}
+
+priv fn without_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
+}

@@ -1,0 +1,71 @@
+/// Fixed sample data without network calls, for tests and design work.
+namespace usage
+
+/// Where the numbers come from. `USAGE_STATS_FAKE` picks the sample data.
+@derive(Copy, Eq)
+pub enum Source {
+    Real
+    Sample
+    /// Claude after a 429: numbers from 20 minutes ago, with a 5-hour window that reset since.
+    RateLimited
+    /// OpenCode isn't installed.
+    ClaudeOnly
+}
+
+pub fn Source.from_env() -> usage.Source needs { std.sys.Env } {
+    let v = std.sys.Env.var_non_empty("USAGE_STATS_FAKE") ?? "0"
+    if v == "0" { .Real } else if v == "ratelimited" { .RateLimited } else if v == "claudeonly" { .ClaudeOnly } else { .Sample }
+}
+
+priv fn sample(id: str, label: str, window: usage.Window, percent: f64, now: usage.Time, left: i64, days: i64) -> usage.Limit {
+    let at = now.plus(left)
+    usage.Limit {
+        id: id.clone()
+        label: label.clone()
+        window
+        percent: .Some(percent)
+        resets_at: .Some(usage.Time { ns: at.ns - at.ns % MINUTE })
+        window_seconds: if window is .FiveHour { 5 * 3600 } else { days * 24 * 3600 }
+    }
+}
+
+pub fn fake_claude(source: usage.Source, now: usage.Time) -> usage.Report needs { std.sys.Clock } {
+    let r = usage.Report.new("claude", "Claude Code", "Claude", now)
+    r.plan = "Pro"
+    let resets = usage.Resets { eligible: true }
+    if source is .RateLimited {
+        r.updated_at = now.plus(-20 * MINUTE)
+        r.limits.items = [
+            sample("session", "5-hour", .FiveHour, 81.0, now, -5 * MINUTE, 0)
+            sample("weekly_all", "Weekly", .Weekly, 6.0, now, -HOUR, 7)
+        ]
+        r.resets = .Some(move resets)
+        return (move r).with(.Error, usage.rate_limited_message(now.plus(4 * MINUTE)))
+    }
+    r.link = "https://claude.ai/settings/usage"
+    let week = (6 * 24 + 22) * HOUR
+    r.limits.items = [
+        sample("session", "5-hour", .FiveHour, 33.0, now, 3 * HOUR + 29 * MINUTE, 0)
+        sample("weekly_all", "Weekly", .Weekly, 6.0, now, week, 7)
+        sample("weekly_scoped:Fable", "Fable", .Weekly, 78.0, now, week, 7)
+    ]
+    resets.grants.items = [usage.Grant {
+        id: "a", label: "New model launch", left: 0, total: 1, ends_at: .Some(now.plus(85 * 24 * HOUR))
+    }]
+    r.resets = .Some(move resets)
+    move r
+}
+
+pub fn fake_opencode(source: usage.Source, now: usage.Time) -> usage.Report {
+    let r = usage.Report.new("opencode", "OpenCode", "OpenCode", now)
+    if source is .ClaudeOnly { return (move r).with(.NotInstalled, "") }
+    r.plan = "Go"
+    r.link = "https://opencode.ai/console"
+    r.limits.items = [
+        sample("rolling", "5-hour", .FiveHour, 12.0, now, 4 * HOUR, 0)
+        sample("weekly", "Weekly", .Weekly, 0.0, now, (6 * 24 + 13) * HOUR, 7)
+        sample("monthly", "Monthly", .Monthly, 93.0, now, (19 * 24 + 9) * HOUR, 31)
+    ]
+    r.balances.items = [usage.Balance { label: "Zen", amount: 12.40, currency: "USD" }]
+    move r
+}

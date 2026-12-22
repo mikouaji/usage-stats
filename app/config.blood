@@ -1,0 +1,123 @@
+/// The settings and the window state, in ~/.config/usage-stats/config.json.
+namespace usage
+
+pub const MIN_REFRESH: i64 = 1
+pub const MAX_REFRESH: i64 = 60
+pub const DEFAULT_REFRESH: i64 = 3
+
+/// What the user changes in the settings view and the tray menu.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub refresh_minutes: i64 = 0
+    pub always_on_top: bool = true
+    /// Off keeps the window on one desktop, see `WindowState.desktop_id`.
+    pub all_desktops: bool = true
+    /// Shows only the 5-hour limits.
+    pub compact: bool = false
+}
+
+pub fn Settings.interval(s: usage.Settings) -> i64 { s.refresh_minutes * MINUTE }
+
+/// The settings with the refresh interval brought into its range.
+pub fn Settings.normal(s: usage.Settings) -> usage.Settings {
+    let minutes = if s.refresh_minutes == 0 { DEFAULT_REFRESH } else { std.num.clamp(s.refresh_minutes, MIN_REFRESH, MAX_REFRESH) }
+    usage.Settings { refresh_minutes: minutes, ..s }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Size { pub w: i64, pub h: i64 }
+
+/// The sizes the user gave the window, one for each layout.
+@derive(Copy, Eq, std.Json)
+pub struct Sizes {
+    @std.Json(omit_empty) pub normal: Option<usage.Size> = .None
+    @std.Json(omit_empty) pub compact: Option<usage.Size> = .None
+}
+
+pub fn Sizes.of(s: usage.Sizes, compact: bool) -> Option<usage.Size> { if compact { s.compact } else { s.normal } }
+
+pub fn Sizes.set(mut s: usage.Sizes, compact: bool, size: Option<usage.Size>) {
+    if compact { s.compact = size } else { s.normal = size }
+}
+
+/// Remembered between runs.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct WindowState {
+    @std.Json(omit_empty) pub x: Option<i64> = .None
+    @std.Json(omit_empty) pub y: Option<i64> = .None
+    pub visible: bool = true
+    pub sizes: usage.Sizes = usage.Sizes {}
+    /// The KWin desktop the window is pinned to when it isn't on all of them.
+    @std.Json(omit_empty) pub desktop_id: str = ""
+    pub has_state: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct ConfigFile {
+    pub settings: usage.Settings = usage.Settings {}
+    pub window: usage.WindowState = usage.WindowState {}
+}
+
+/// The config file and where it lives. An empty path saves nothing.
+pub struct Config {
+    pub path: str = ""
+    pub settings: usage.Settings = usage.Settings { refresh_minutes: DEFAULT_REFRESH }
+    pub window: usage.WindowState = usage.WindowState {}
+}
+
+/// `$XDG_CONFIG_HOME`, `~/.config` without it, or `""` when there is no home either.
+pub fn config_dir() -> str needs { std.sys.Env } { xdg_dir("XDG_CONFIG_HOME", ".config") }
+
+pub fn xdg_dir(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(dir) { return dir }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return "$home/$fallback" }
+    ""
+}
+
+/// Makes `dir`, readable only by the user, and everything above it.
+pub fn make_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let parent = try { std.path.parent(dir)? } catch { NotFound { .. } => "" }
+    if parent != "" { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+}
+
+/// Reads the config. A missing or broken file gives the defaults; a broken one is reported.
+pub fn Config.load() -> usage.Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = config_dir()
+    let c = usage.Config {}
+    if dir == "" { return move c }
+    c.path = "$dir/usage-stats/config.json"
+    if !(std.sys.Fs.exists(c.path) ?? false) { return move c }
+    let problem = try {
+        let file = std.json.decode<usage.ConfigFile>(std.sys.Fs.read_text(c.path)?)?
+        c.settings = file.settings.normal()
+        c.window = file.window.clone()
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "$kind"
+        std.Malformed { .. } => "not UTF-8"
+        std.json.Bad { .. } => "not valid JSON for this app"
+    }
+    if problem != "" { std.sys.Stdio.eprintln("usage-stats: config: $problem (using defaults)") }
+    move c
+}
+
+pub fn Config.save(c: usage.Config) needs { std.sys.Fs, std.sys.Stdio } {
+    if c.path == "" { return }
+    let problem = try {
+        let text = std.json.encode(usage.ConfigFile { settings: c.settings, window: c.window.clone() })
+        make_private_dir(std.path.parent(c.path)?)?
+        std.sys.Fs.write_atomic(c.path, std.bytes.of_str(std.json.format_pretty(text)?))?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "$kind"
+        NotFound { .. } | std.json.Bad { .. } => "bad path or value"
+    }
+    if problem != "" { std.sys.Stdio.eprintln("usage-stats: saving the config failed: $problem") }
+}
+
+pub fn Config.save_window(mut c: usage.Config) needs { std.sys.Fs, std.sys.Stdio } {
+    c.window.has_state = true
+    c.save()
+}

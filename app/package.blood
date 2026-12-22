@@ -1,0 +1,11 @@
+/// The tray app and its command line.
+Package {
+    name: "usage"
+    entry: "usage.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["blood_ui_start_move", "send", "recv", "poll", "close", "waitpid"] } }
+}

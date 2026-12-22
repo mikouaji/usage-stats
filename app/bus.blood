@@ -1,0 +1,441 @@
+/// A small D-Bus client for one connection to the session bus: calls, replies, signals and
+/// serving methods. It covers the types that the tray and KWin use, in little-endian order.
+/// The format is https://dbus.freedesktop.org/doc/dbus-specification.html.
+namespace usage
+
+/// Socket calls on a plain descriptor number, which the event loop also watches.
+extern service Socket {
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn recv(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn poll(mut fds: std.os.PollBatch, count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+priv const DONT_WAIT: i32 = 0x40
+priv const NO_SIGNAL: i32 = 0x4000
+
+/// How long a call may take. The bus and KWin answer in a few milliseconds.
+priv const CALL_WAIT: i64 = 2 * SECOND
+
+/// The bus is gone, or it didn't answer in time.
+@derive(Eq, Show)
+pub struct BusDown { pub why: str }
+
+// ---- Writing values ----
+
+/// A message body, or a part of one.
+pub struct Wire { pub data: Vec<u8> = [] }
+
+pub fn Wire.align(mut w: usage.Wire, n: u64) { while w.data.len() % n != 0 { w.data.push(0) } }
+
+pub fn Wire.byte(mut w: usage.Wire, v: u8) { w.data.push(v) }
+
+pub fn Wire.u32(mut w: usage.Wire, v: u32) {
+    w.align(4)
+    for i in 0..4 { w.data.push(((v >> (i * 8).to_u32()) & 0xff).to_u8()) }
+}
+
+pub fn Wire.i32(mut w: usage.Wire, v: i32) { w.u32((v.to_i64() & 0xffffffff).to_u32()) }
+
+pub fn Wire.bool(mut w: usage.Wire, v: bool) { w.u32(if v { 1 } else { 0 }) }
+
+/// A string or an object path.
+pub fn Wire.str(mut w: usage.Wire, s: str) {
+    w.u32(s.len().to_u32())
+    for i in 0..s.len() { w.data.push(s.byte(i)) }
+    w.data.push(0)
+}
+
+/// A signature, which also opens a variant of that type.
+pub fn Wire.sig(mut w: usage.Wire, s: str) {
+    w.data.push(s.len().to_u8())
+    for i in 0..s.len() { w.data.push(s.byte(i)) }
+    w.data.push(0)
+}
+
+/// Opens an array whose items align to `item`. Pass the result to `end` after the last item.
+pub fn Wire.begin(mut w: usage.Wire, item: u64) -> (u64, u64) {
+    w.u32(0)
+    let size_at = w.data.len() - 4
+    w.align(item)
+    (size_at, w.data.len())
+}
+
+pub fn Wire.end(mut w: usage.Wire, open: (u64, u64)) {
+    let size = (w.data.len() - open.1).to_u32()
+    for i in 0..4 { w.data[open.0 + i] = ((size >> (i * 8).to_u32()) & 0xff).to_u8() }
+}
+
+pub fn Wire.variant_str(mut w: usage.Wire, s: str) {
+    w.sig("s")
+    w.str(s)
+}
+
+pub fn Wire.variant_bool(mut w: usage.Wire, v: bool) {
+    w.sig("b")
+    w.bool(v)
+}
+
+pub fn Wire.variant_i32(mut w: usage.Wire, v: i32) {
+    w.sig("i")
+    w.i32(v)
+}
+
+// ---- Reading values ----
+
+/// Reads a body front to back. A read past the end gives zero or `""`, and `broken` is set.
+pub struct Reader { pub data: Vec<u8>, pub at: u64 = 0, pub broken: bool = false }
+
+pub fn Reader.align(mut r: usage.Reader, n: u64) { while r.at % n != 0 { r.at += 1 } }
+
+pub fn Reader.byte(mut r: usage.Reader) -> u8 {
+    if r.at >= r.data.len() {
+        r.broken = true
+        return 0
+    }
+    r.at += 1
+    r.data[r.at - 1]
+}
+
+pub fn Reader.u32(mut r: usage.Reader) -> u32 {
+    r.align(4)
+    let v: u32 = 0
+    for i in 0..4 { v = v | (r.byte().to_u32() << (i * 8).to_u32()) }
+    v
+}
+
+pub fn Reader.i32(mut r: usage.Reader) -> i32 {
+    let v = r.u32().to_i64()
+    (if v >= 0x80000000 { v - 0x100000000 } else { v }).to_i32()
+}
+
+pub fn Reader.str(mut r: usage.Reader) -> str { let n = r.u32().to_u64(); r.text(n) }
+
+pub fn Reader.sig(mut r: usage.Reader) -> str { let n = r.byte().to_u64(); r.text(n) }
+
+priv fn Reader.text(mut r: usage.Reader, n: u64) -> str {
+    if r.at + n + 1 > r.data.len() {
+        r.broken = true
+        r.at = r.data.len()
+        return ""
+    }
+    let start = r.at
+    r.at += n + 1
+    try { std.bytes.to_str(r.data[start..start + n])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Steps over one value of the first type in `sig`, and returns the rest of `sig`.
+pub fn Reader.skip(mut r: usage.Reader, sig: str) -> str {
+    if sig == "" { return "" }
+    let c = sig.byte(0)
+    let rest = sig[1..sig.len()].clone()
+    if c == 'y' { let _ = r.byte() }
+    else if c == 'n' || c == 'q' { r.align(2); r.at += 2 }
+    else if c == 'b' || c == 'i' || c == 'u' || c == 'h' { let _ = r.u32() }
+    else if c == 'x' || c == 't' || c == 'd' { r.align(8); r.at += 8 }
+    else if c == 's' || c == 'o' { let _ = r.str() }
+    else if c == 'g' { let _ = r.sig() }
+    else if c == 'v' { let inner = r.sig(); let _ = r.skip(inner) }
+    else if c == 'a' {
+        let size = r.u32().to_u64()
+        let item = if rest == "" { 'y' } else { rest.byte(0) }
+        if item == '(' || item == '{' || item == 'x' || item == 't' || item == 'd' { r.align(8) }
+        r.at += size
+        return after_type(rest)
+    } else if c == '(' || c == '{' {
+        r.align(8)
+        let inner = rest
+        while inner != "" && inner.byte(0) != ')' && inner.byte(0) != '}' && !r.broken { inner = r.skip(inner) }
+        return if inner == "" { "" } else { inner[1..inner.len()].clone() }
+    } else { r.broken = true }
+    if r.at > r.data.len() { r.broken = true }
+    rest
+}
+
+/// `sig` without its first complete type.
+pub fn after_type(sig: str) -> str {
+    let depth: i64 = 0
+    for i in 0..sig.len() {
+        let c = sig.byte(i)
+        if c == 'a' { continue }
+        if c == '(' || c == '{' { depth += 1 }
+        if c == ')' || c == '}' { depth -= 1 }
+        if depth == 0 { return sig[i + 1..sig.len()].clone() }
+    }
+    ""
+}
+
+// ---- Messages ----
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Reply, Failure, Signal }
+
+pub struct Message {
+    pub kind: usage.Kind
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    /// Where it goes, or `""` for a signal to everyone.
+    pub to: str = ""
+    pub sender: str = ""
+    pub signature: str = ""
+    pub body: Vec<u8> = []
+    pub serial: u32 = 0
+    /// The serial of the call that this answers.
+    pub reply_to: u32 = 0
+    /// The caller waits for no answer.
+    pub quiet: bool = false
+}
+
+pub fn Message.reader(m: usage.Message) -> usage.Reader { usage.Reader { data: m.body.clone() } }
+
+pub fn Message.encode(m: usage.Message) -> Vec<u8> {
+    let w = usage.Wire {}
+    w.byte('l')
+    w.byte(match m.kind { .Call => 1, .Reply => 2, .Failure => 3, .Signal => 4 })
+    w.byte(if m.quiet { 1 } else { 0 })
+    w.byte(1)
+    w.u32(m.body.len().to_u32())
+    w.u32(m.serial)
+    let fields = w.begin(8)
+    header_field(mut w, 1, "o", m.path)
+    header_field(mut w, 2, "s", m.interface)
+    header_field(mut w, 3, "s", m.member)
+    if m.kind is .Failure { header_field(mut w, 4, "s", "org.freedesktop.DBus.Error.Failed") }
+    if m.reply_to != 0 {
+        w.align(8)
+        w.byte(5)
+        w.sig("u")
+        w.u32(m.reply_to)
+    }
+    header_field(mut w, 6, "s", m.to)
+    if m.signature != "" {
+        w.align(8)
+        w.byte(8)
+        w.sig("g")
+        w.sig(m.signature)
+    }
+    w.end(fields)
+    w.align(8)
+    w.data.append_copy(m.body)
+    move w.data
+}
+
+priv fn header_field(mut w: usage.Wire, code: u8, sig: str, value: str) {
+    if value == "" { return }
+    w.align(8)
+    w.byte(code)
+    w.sig(sig)
+    w.str(value)
+}
+
+/// The length of the message at the front of `data`, or none while its start is incomplete.
+pub fn message_size(data: Vec<u8>) -> Option<u64> {
+    if data.len() < 16 { return .None }
+    let header = (16 + word_at(data, 12) + 7) / 8 * 8
+    .Some(header + word_at(data, 4))
+}
+
+priv fn word_at(data: Vec<u8>, at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 { v = v * 256 + data[at + 3 - i].to_u64() }
+    v
+}
+
+/// Reads one complete message. None when it is broken or in the other byte order.
+pub fn decode_message(data: Vec<u8>) -> Option<usage.Message> {
+    let r = usage.Reader { data: data.clone() }
+    if r.byte() != 'l' { return .None }
+    let code = r.byte()
+    let kind: usage.Kind = if code == 1 { .Call } else if code == 2 { .Reply } else if code == 3 { .Failure } else { .Signal }
+    let quiet = r.byte() & 1 == 1
+    let _ = r.byte()
+    let body_size = r.u32().to_u64()
+    let m = usage.Message { kind, quiet, serial: r.u32() }
+    let end = r.u32().to_u64() + 16
+    while r.at < end && !r.broken {
+        r.align(8)
+        let field = r.byte()
+        let sig = r.sig()
+        if field == 1 { m.path = r.str() }
+        else if field == 2 { m.interface = r.str() }
+        else if field == 3 { m.member = r.str() }
+        else if field == 5 { m.reply_to = r.u32() }
+        else if field == 6 { m.to = r.str() }
+        else if field == 7 { m.sender = r.str() }
+        else if field == 8 { m.signature = r.sig() }
+        else { let _ = r.skip(sig) }
+    }
+    r.align(8)
+    if r.broken || r.at + body_size > data.len() { return .None }
+    m.body = data[r.at..r.at + body_size].to_vec()
+    .Some(move m)
+}
+
+// ---- The connection ----
+
+pub struct Bus {
+    /// The socket, for the event loop.
+    pub fd: i32
+    /// The name the bus gave this connection, such as `:1.42`.
+    pub name: str = ""
+    priv serial: u32 = 0
+    /// Received bytes that aren't a whole message yet.
+    priv inbox: Vec<u8> = []
+    /// Messages that arrived while a call waited for its reply.
+    priv queue: Vec<usage.Message> = []
+}
+
+/// Connects to the session bus.
+pub fn Bus.open() -> usage.Bus needs { std.sys.Clock, std.sys.Env, std.os.Libc, Socket } fails { usage.BusDown } {
+    let address = std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS")
+        ?? "unix:path=${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""}/bus"
+    let path = socket_path(address) ?? fail usage.BusDown { why: "unsupported address $address" }
+    let fd = try { std.os.into_raw(std.os.unix_connect(path)?) } catch {
+        std.os.Errno { code } => fail usage.BusDown { why: "connecting to $path: errno $code" }
+    }
+    let b = usage.Bus { fd }
+    // Empty credentials: the bus takes the user from the socket.
+    b.send_bytes(std.bytes.of_str("\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n"))?
+    let lines: u64 = 0
+    let give_up = usage.Time.now().plus(CALL_WAIT)
+    while lines < 2 {
+        b.receive(give_up)?
+        while b.inbox.find_index({ c => c == '\n' }) is .Some(end) {
+            let line = std.bytes.to_str(b.inbox[0..end]) ?? ""
+            if !line.starts_with(if lines == 0 { "DATA" } else { "OK" }) {
+                fail usage.BusDown { why: "the bus refused the login: ${line.trim()}" }
+            }
+            b.inbox = b.inbox[end + 1..b.inbox.len()].to_vec()
+            lines += 1
+        }
+    }
+    let hello = b.call(bus_call("Hello"))?.reader()
+    b.name = hello.str()
+    b
+}
+
+/// The socket path in an address such as `unix:path=/run/user/1000/bus,guid=...`.
+pub fn socket_path(address: str) -> Option<str> {
+    for part in address.split(";") {
+        if !part.starts_with("unix:") { continue }
+        let pairs = part["unix:".len()..part.len()].clone()
+        for pair in pairs.split(",") {
+            if pair.starts_with("path=") { return .Some(pair["path=".len()..pair.len()].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Bus.close(b: usage.Bus) needs { Socket } { let _ = try Socket.close(b.fd) }
+
+/// A call to the bus itself.
+pub fn bus_call(member: str) -> usage.Message {
+    usage.Message {
+        kind: .Call
+        to: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        interface: "org.freedesktop.DBus"
+        member: member.clone()
+    }
+}
+
+/// Sends a message and returns its serial.
+pub fn Bus.send(mut b: usage.Bus, move m: usage.Message) -> u32 needs { Socket } fails { usage.BusDown } {
+    b.serial += 1
+    m.serial = b.serial
+    b.send_bytes(m.encode())?
+    m.serial
+}
+
+/// Calls a method and waits for the answer. Other messages that arrive meanwhile wait in `next`.
+/// An error answer fails like a lost connection.
+pub fn Bus.call(mut b: usage.Bus, move m: usage.Message) -> usage.Message
+needs { std.sys.Clock, Socket } fails { usage.BusDown } {
+    let what = m.member.clone()
+    let serial = b.send(move m)?
+    let give_up = usage.Time.now().plus(CALL_WAIT)
+    loop {
+        let answer = b.take_queued({ q => q.reply_to == serial && (q.kind is .Reply || q.kind is .Failure) })
+        if move answer is .Some(a) {
+            if a.kind is .Failure {
+                let r = a.reader()
+                fail usage.BusDown { why: "$what: ${r.str()}" }
+            }
+            return move a
+        }
+        b.receive(give_up)?
+        b.split()
+    }
+}
+
+/// Waits for a call from another program that `wanted` picks, and leaves the rest for `next`.
+pub fn Bus.wait_for(mut b: usage.Bus, wait: i64, wanted: |usage.Message| -> bool) -> usage.Message
+needs { std.sys.Clock, Socket } fails { usage.BusDown } {
+    let give_up = usage.Time.now().plus(wait)
+    loop {
+        let found = b.take_queued({ q => wanted(q) })
+        if move found is .Some(m) { return move m }
+        b.receive(give_up)?
+        b.split()
+    }
+}
+
+/// The next message that already arrived, or none. Never waits.
+pub fn Bus.next(mut b: usage.Bus) -> Option<usage.Message> needs { Socket } fails { usage.BusDown } {
+    if b.queue.is_empty() {
+        while b.read_some()? {}
+        b.split()
+    }
+    b.take_queued({ _q => true })
+}
+
+priv fn Bus.take_queued(mut b: usage.Bus, wanted: |usage.Message| -> bool) -> Option<usage.Message> {
+    let at = b.queue.find_index({ q => wanted(q) }) ?? { return .None }
+    (try b.queue.remove(at)).ok()
+}
+
+/// Moves the whole messages from the inbox to the queue.
+priv fn Bus.split(mut b: usage.Bus) {
+    while message_size(b.inbox) is .Some(size) && b.inbox.len() >= size {
+        if decode_message(b.inbox[0..size].to_vec()) is .Some(m) { b.queue.push(m.clone()) }
+        b.inbox = b.inbox[size..b.inbox.len()].to_vec()
+    }
+}
+
+/// Waits for bytes and reads them.
+priv fn Bus.receive(mut b: usage.Bus, give_up: usage.Time) needs { std.sys.Clock, Socket } fails { usage.BusDown } {
+    loop {
+        let left = (give_up.ns - usage.Time.now().ns) / 1000000
+        if left <= 0 { fail usage.BusDown { why: "no answer in time" } }
+        let fds = std.os.poll_batch(b.fd, std.os.POLLIN)
+        let ready = try { Socket.poll(mut fds, 1, left.to_i32())? } catch { std.os.Errno { .. } => 0 }
+        if ready > 0 && b.read_some()? { return }
+    }
+}
+
+/// Reads what is there. False when there is nothing.
+priv fn Bus.read_some(mut b: usage.Bus) -> bool needs { Socket } fails { usage.BusDown } {
+    let part: [u8; 4096] = [0; 4096]
+    let n = try { Socket.recv(b.fd, mut part[0..4096], DONT_WAIT)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+            fail usage.BusDown { why: "reading: errno $code" }
+        }
+    }
+    if n <= 0 { fail usage.BusDown { why: "the bus closed the connection" } }
+    b.inbox.append_copy(part[0..n.to_u64()].to_vec())
+    true
+}
+
+priv fn Bus.send_bytes(b: usage.Bus, bytes: [u8]) needs { Socket } fails { usage.BusDown } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = try { Socket.send(b.fd, bytes[at..bytes.len()], NO_SIGNAL)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { 0 } else { fail usage.BusDown { why: "writing: errno $code" } }
+            }
+        }
+        at += n.to_u64()
+    }
+}

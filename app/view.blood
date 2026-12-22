@@ -1,0 +1,424 @@
+/// Draws the window: the title bar, the two layouts, the settings form and the tooltip.
+namespace usage
+
+// The palette: Breeze with a moss green.
+fn bg() -> ui.Color { ui.Color.srgb(0x20, 0x23, 0x26, 1.0) }
+fn track() -> ui.Color { ui.Color.srgb(0x31, 0x36, 0x3b, 1.0) }
+fn edge() -> ui.Color { ui.Color.srgb(0x3b, 0x40, 0x45, 1.0) }
+fn text() -> ui.Color { ui.Color.srgb(0xfc, 0xfc, 0xfc, 1.0) }
+fn muted() -> ui.Color { ui.Color.srgb(0xa1, 0xa9, 0xb1, 1.0) }
+fn good() -> ui.Color { ui.Color.srgb(0xa9, 0xd3, 0x7a, 1.0) }
+fn warn() -> ui.Color { ui.Color.srgb(0xf6, 0x74, 0x00, 1.0) }
+fn crit() -> ui.Color { ui.Color.srgb(0xda, 0x44, 0x53, 1.0) }
+
+fn level_color(l: usage.Level) -> ui.Color { match l { .Normal => good(), .Warning => warn(), .Critical => crit() } }
+
+pub const FONT_NAME: str = "Noto Sans"
+pub const PLAIN: u8 = 16
+pub const STRONG: u8 = 17
+
+fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+
+priv const BODY: f32 = 12.5
+priv const SMALL: f32 = 11.0
+priv const NUMBER: f32 = 13.5
+priv const NAME: f32 = 13.0
+priv const PAD: f32 = 12.0
+priv const GAP: f32 = 8.0
+priv const BAR_H: f32 = 28.0
+
+fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+fn ink(mut v: ui.View<usage.Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: font(pt, face), color: .Some(color) })
+}
+
+fn ink_right(mut v: ui.View<usage.Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: font(pt, face), color: .Some(color), text_align: .Some(.Right) })
+}
+
+fn padding(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+
+/// The whole window. `now` is for the tooltip's delay.
+pub fn draw(a: usage.App, mut v: ui.View<usage.Msg>, now: usage.Time) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    let frame = v.style(ui.Style { bg: .Some(bg()), border_w: 1.0, border: .Some(edge()), clip_children: true })
+    let compact = a.is_compact()
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: frame }) { mut v =>
+        if compact {
+            v.row("compact", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_compact(a, mut v) }
+        } else {
+            v.col("full", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                title_bar(a, mut v)
+                v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("content", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        if a.in_settings { settings_form(a, mut v) } else { cards(a, mut v) }
+                    }
+                }
+            }
+        }
+    }
+    if a.tip is .Some(t) && now.ns - a.tip_at.ns >= TIP_DELAY { tooltip(t, mut v) }
+}
+
+/// The box whose height the window follows.
+pub fn content_id(compact: bool) -> ui.Id {
+    let window = ui.Id.root().child("window")
+    if compact { window.child("compact").child("side").child("content") } else { window.child("full").child("body").child("content") }
+}
+
+/// The height around the content: the title bar and the frame.
+pub fn chrome_height(compact: bool) -> f32 { if compact { 2.0 } else { BAR_H + 2.0 } }
+
+// ---- Title bar ----
+
+fn title_bar(a: usage.App, mut v: ui.View<usage.Msg>) {
+    v.row("bar", ui.Box { w: .Fill, h: fixed(BAR_H - 1.0), align: .Center, pad: padding(PAD, 0.0, 4.0, 0.0) }) { mut v =>
+        let small = ink(mut v, SMALL, PLAIN, muted())
+        v.row("grab", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.text("status", one_line(mut v, a.screen.status, font(SMALL, PLAIN), v.width() - 130.0), small)
+        }
+        grabs(mut v)
+        let hint = "Refresh now (a service waiting after a rate limit, or read in the last minute, is skipped)"
+        tool(mut v, "refresh", hint, .Refresh, 24.0, .Refresh, false, a)
+        tool(mut v, "compact", "Compact", .Fewer, 24.0, .Compact { on: true }, false, a)
+        tool(mut v, "settings", "Settings", .Sliders, 24.0, .TogglePage, a.in_settings, a)
+        tool(mut v, "hide", "Hide (Esc)", .Cross, 24.0, .Hide, false, a)
+    }
+    hairline(mut v, "bar-edge")
+}
+
+fn hairline(mut v: ui.View<usage.Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(edge()) })
+    v.rect(key, ui.Box { w: .Fill, h: fixed(1.0), style: st })
+}
+
+/// A press on the box just drawn moves the window.
+fn grabs(mut v: ui.View<usage.Msg>) {
+    v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(usage.Msg.Grab), _ => .Pass } }
+}
+
+/// Shows a tooltip for the box just drawn while the pointer rests on it.
+fn hint(mut v: ui.View<usage.Msg>, text: str, a: usage.App) {
+    if text == "" { return }
+    v.on_input { move e => match e.kind {
+        .Move => {
+            let tip = usage.Tip { text: text.clone(), x: e.rect.x, y: e.rect.y, h: e.rect.h }
+            if a.tip is .Some(t) && t == tip { .Pass } else { .Send(usage.Msg.Over { tip }) }
+        }
+        .Leave => .Send(usage.Msg.Out)
+        _ => .Pass
+    } }
+}
+
+@derive(Copy)
+enum Icon { Refresh, Fewer, More, Sliders, Cross }
+
+fn tool(mut v: ui.View<usage.Msg>, key: str, label: str, icon: Icon, size: f32, move msg: usage.Msg, pressed: bool, a: usage.App) {
+    let turning = icon is .Refresh && a.snap.refreshing
+    let base = ui.Style { radius: 5.0, hover_bg: .Some(track()), pressed_bg: .Some(track()), bg: .Some(if pressed { track() } else { ui.Color.clear() }) }
+    let st = v.style(base)
+    v.stack(key, ui.Box { w: fixed(size), h: fixed(size), style: st }) { mut v =>
+        v.on_click(move msg)
+        let lit = pressed || v.is_hovered(v.last_id())
+        v.describe(0, label)
+        let inset = (size - 14.0) / 2.0
+        v.col("pad", ui.Box { w: .Fill, h: .Fill, pad: padding(inset, inset, inset, inset) }) { mut v =>
+            let color = if lit { text() } else { muted() }
+            if turning {
+                v.canvas("icon", ui.Size { w: 14.0, h: 14.0 }) { mut c, t => draw_icon(mut c, icon, color, turn_of(t.ns)) }
+            } else {
+                v.canvas_static("icon", ui.Size { w: 14.0, h: 14.0 }) { mut c => draw_icon(mut c, icon, color, 0.0) }
+            }
+        }
+    }
+    hint(mut v, label, a)
+}
+
+/// One turn takes 0.9 seconds.
+fn turn_of(ns: u64) -> f32 { ((ns % 900000000).to_f64() / 900000000.0 * std.f64.TAU).to_f32() }
+
+/// The icons are drawn on a 16 by 16 grid.
+fn draw_icon(mut c: ui.canvas.Ctx, icon: Icon, color: ui.Color, turn: f32) {
+    let k: f32 = 14.0 / 16.0
+    let st = ui.canvas.StrokeStyle { width: 1.5 * k, ink: color }
+    match icon {
+        .Refresh => {
+            // An open circle with an arrow head at its end.
+            let mid = ui.canvas.Pt.new(8.0 * k, 8.0 * k)
+            c.arc(mid, 5.5 * k, turn, turn + 5.54, st)
+            let tip = ui.canvas.Pt.new(13.5 * k, 5.5 * k).rotate(mid, turn)
+            c.line(ui.canvas.Pt.new(13.5 * k, 2.5 * k).rotate(mid, turn), tip, st)
+            c.line(tip, ui.canvas.Pt.new(10.5 * k, 5.5 * k).rotate(mid, turn), st)
+        }
+        .Fewer => for y in [6.0f32, 10.0] { stroke(mut c, 3.0, y, 13.0, y, st) }
+        .More => for y in [4.0f32, 8.0, 12.0] { stroke(mut c, 3.0, y, 13.0, y, st) }
+        .Sliders => {
+            stroke(mut c, 2.5, 4.5, 8.5, 4.5, st)
+            stroke(mut c, 11.5, 4.5, 13.5, 4.5, st)
+            stroke(mut c, 2.5, 11.5, 4.5, 11.5, st)
+            stroke(mut c, 7.5, 11.5, 13.5, 11.5, st)
+            c.arc(ui.canvas.Pt.new(10.0 * k, 4.5 * k), 1.5 * k, 0.0, std.f32.TAU, st)
+            c.arc(ui.canvas.Pt.new(6.0 * k, 11.5 * k), 1.5 * k, 0.0, std.f32.TAU, st)
+        }
+        .Cross => {
+            stroke(mut c, 4.0, 4.0, 12.0, 12.0, st)
+            stroke(mut c, 12.0, 4.0, 4.0, 12.0, st)
+        }
+    }
+}
+
+fn stroke(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    let k: f32 = 14.0 / 16.0
+    c.line(ui.canvas.Pt.new(x0 * k, y0 * k), ui.canvas.Pt.new(x1 * k, y1 * k), st)
+}
+
+/// The text, cut with an ellipsis when it is wider than `room`.
+fn one_line(mut v: ui.View<usage.Msg>, s: str, f: ui.Font, room: f32) -> str {
+    if v.measure_text(s, f) <= room { return s.clone() }
+    let end = s.len()
+    while end > 0 {
+        end -= 1
+        // Not inside a character.
+        if s.byte(end) & 0xc0 == 0x80 { continue }
+        let cut = "${s[0..end].trim()}…"
+        if v.measure_text(cut, f) <= room { return cut }
+    }
+    ""
+}
+
+// ---- Limits ----
+
+/// Column widths shared by every line of a view, so the bars line up.
+@derive(Copy)
+struct Columns {
+    label: f32 = 0.0
+    bar: f32 = 0.0
+    /// Room for two digits and the sign at least, so the column doesn't jump at 10%.
+    percent: f32 = 35.1
+    when: f32 = 0.0
+    /// A narrow window puts the bar under the texts.
+    stacked: bool = false
+}
+
+/// Widens the columns for these lines.
+fn Columns.add(mut c: usage.Columns, mut v: ui.View<usage.Msg>, lines: Vec<usage.Line>) {
+    for l in lines {
+        c.label = std.f32.max(c.label, std.f32.ceil(v.measure_text(l.label, font(BODY, PLAIN))))
+        c.percent = std.f32.max(c.percent, std.f32.ceil(v.measure_text(l.percent, font(NUMBER, STRONG))))
+        c.when = std.f32.max(c.when, std.f32.ceil(v.measure_text(l.when, font(SMALL, PLAIN))))
+    }
+}
+
+/// Gives the bar what the other columns leave of `room`.
+fn Columns.fill(mut c: usage.Columns, room: f32) {
+    c.stacked = room <= 226.0
+    c.bar = if c.stacked { room } else { std.f32.max(room - c.label - c.percent - c.when - 3.0 * GAP, 36.0) }
+}
+
+fn limit_line(mut v: ui.View<usage.Msg>, ix: u64, l: usage.Line, c: usage.Columns, a: usage.App) {
+    let st = v.style(ui.Style { opacity: if l.stale { 0.65 } else { 1.0 } })
+    let color = level_color(l.level)
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st }) { mut v =>
+        v.row("texts", ui.Box { w: .Fill, h: fixed(17.0), gap: GAP, align: .Center }) { mut v =>
+            let label_st = ink(mut v, BODY, PLAIN, text())
+            v.text_box("label", l.label, if c.stacked { .Fill } else { fixed(c.label) }, .Hug, label_st)
+            if l.note != "" {
+                let note_st = ink(mut v, SMALL, PLAIN, muted())
+                let room = c.bar + c.percent + c.when + GAP - 12.0
+                v.text_box("note", one_line(mut v, l.note, font(SMALL, PLAIN), room), .Fill, .Hug, note_st)
+                v.text_box("none", "—", .Hug, .Hug, ink(mut v, NUMBER, STRONG, text()))
+                return
+            }
+            if !c.stacked { meter(mut v, l, c.bar, color) }
+            let percent_st = ink_right(mut v, NUMBER, STRONG, color)
+            let when_st = ink_right(mut v, SMALL, PLAIN, muted())
+            if c.stacked { v.text_box("when", l.when, fixed(c.when), .Hug, when_st) }
+            v.text_box("percent", l.percent, fixed(c.percent), .Hug, percent_st)
+            if !c.stacked { v.text_box("when", l.when, fixed(c.when), .Hug, when_st) }
+        }
+        if c.stacked && l.note == "" { meter(mut v, l, c.bar, color) }
+    }
+    hint(mut v, l.tip, a)
+}
+
+/// The bar, with a tick that shows how far through its window the clock is.
+fn meter(mut v: ui.View<usage.Msg>, l: usage.Line, w: f32, color: ui.Color) {
+    v.stack("meter", ui.Box { w: fixed(w), h: fixed(12.0) }) { mut v =>
+        bar_part(mut v, "track", 0.0, 3.0, w, 6.0, 3.0, track())
+        let used = v.spring("used", l.used, ui.motion.SETTLE)
+        if used > 0.0 { bar_part(mut v, "fill", 0.0, 3.0, std.f32.max(w * used, 1.0), 6.0, 3.0, color) }
+        if l.passed is .Some(at) {
+            let x = w * at
+            bar_part(mut v, "tick-gap", x - 2.5, 0.0, 5.0, 12.0, 2.5, bg())
+            bar_part(mut v, "tick", x - 1.0, 0.0, 2.0, 12.0, 1.0, text())
+        }
+    }
+}
+
+/// A rounded box at a place in a stack.
+fn bar_part(mut v: ui.View<usage.Msg>, key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: padding(std.f32.max(x, 0.0), y, 0.0, 0.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(color), radius })
+        v.rect("box", ui.Box { w: fixed(w), h: fixed(h), style: st })
+    }
+}
+
+fn cards(a: usage.App, mut v: ui.View<usage.Msg>) {
+    let s = a.screen
+    if s.cards.is_empty() {
+        let st = ink(mut v, BODY, PLAIN, muted())
+        v.col("empty", ui.Box { w: .Fill, h: .Hug, pad: padding(PAD, 12.0, PAD, 12.0) }) { mut v =>
+            v.text_box("text", s.empty, .Fill, .Hug, st)
+        }
+        return
+    }
+    let room = v.width() - 2.0 - 2.0 * PAD
+    let c = usage.Columns {}
+    for one in s.cards { c.add(mut v, one.lines) }
+    c.fill(room)
+    for i in 0..s.cards.len() {
+        if i > 0 { hairline(mut v, "between-$i") }
+        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: padding(PAD, 9.0, PAD, 10.0) }) { mut v =>
+            draw_card(a, s.cards[i], c, room, mut v)
+        }
+    }
+}
+
+fn draw_card(a: usage.App, one: usage.Card, c: usage.Columns, room: f32, mut v: ui.View<usage.Msg>) {
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: GAP, align: .Baseline }) { mut v =>
+        let name_st = ink(mut v, NAME, STRONG, text())
+        if one.link == "" { v.text("name", one.name, name_st) } else {
+            v.col("link", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.on_click(usage.Msg.Open { url: one.link.clone() })
+                let hovered = v.is_hovered(v.last_id())
+                v.describe(0, "Open ${one.link}")
+                v.text("name", one.name, name_st)
+                let line_st = v.style(ui.Style { bg: .Some(if hovered { text() } else { ui.Color.clear() }) })
+                v.rect("underline", ui.Box { w: .Fill, h: fixed(1.0), style: line_st })
+            }
+            hint(mut v, "Open ${one.link}", a)
+        }
+        let used = v.measure_text(one.name, font(NAME, STRONG)) + GAP
+        let note_st = ink_right(mut v, SMALL, PLAIN, if one.note_good { good() } else { muted() })
+        v.text_box("note", one_line(mut v, one.note, font(SMALL, PLAIN), room - used), .Fill, .Hug, note_st)
+        hint(mut v, one.note_tip, a)
+    }
+    v.spacer("under-head", .Fill, fixed(5.0))
+    if one.message != "" {
+        let st = ink(mut v, SMALL, PLAIN, if one.is_error { crit() } else { muted() })
+        v.text_box("message", one.message, .Fill, .Hug, st)
+        v.spacer("under-message", .Fill, fixed(6.0))
+    }
+    v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: if c.stacked { 8.0 } else { 7.0 } }) { mut v =>
+        for i in 0..one.lines.len() { limit_line(mut v, i, one.lines[i], c, a) }
+    }
+}
+
+// ---- Compact mode ----
+
+fn draw_compact(a: usage.App, mut v: ui.View<usage.Msg>) {
+    let lines = a.screen.compact
+    v.col("side", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+        v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: padding(10.0, 8.0, 4.0, 8.0) }) { mut v =>
+            if lines.is_empty() {
+                let st = ink(mut v, BODY, PLAIN, muted())
+                v.text_box("empty", a.screen.empty, .Fill, .Hug, st)
+            }
+            let c = usage.Columns {}
+            c.add(mut v, lines)
+            // The buttons' column and the padding around the lines.
+            c.fill(v.width() - 2.0 - 31.0 - 14.0)
+            for i in 0..lines.len() { limit_line(mut v, i, lines[i], c, a) }
+        }
+    }
+    grabs(mut v)
+    v.col("tools", ui.Box { w: .Hug, h: .Fill, gap: 2.0, justify: .Center, pad: padding(2.0, 6.0, 7.0, 6.0) }) { mut v =>
+        tool(mut v, "more", "Show everything", .More, 22.0, .Compact { on: false }, false, a)
+        tool(mut v, "hide", "Hide (Esc)", .Cross, 22.0, .Hide, false, a)
+    }
+}
+
+// ---- Settings ----
+
+fn settings_form(a: usage.App, mut v: ui.View<usage.Msg>) {
+    v.col("settings", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: padding(PAD, 10.0, PAD, 12.0) }) { mut v =>
+        v.text("title", "Settings", ink(mut v, NAME, STRONG, text()))
+        let body = ink(mut v, BODY, PLAIN, text())
+        v.row("minutes", ui.Box { w: .Fill, h: .Hug, min_h: 24.0, gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("label", "Refresh every", .Fill, .Hug, body)
+            let field_st = v.style(ui.Style {
+                font: font(BODY, PLAIN), color: .Some(text()), text_align: .Some(.Right), pad: padding(6.0, 2.0, 6.0, 2.0)
+                bg: .Some(track()), border: .Some(edge()), border_w: 1.0, radius: 5.0
+            })
+            v.field("field", "Refresh every, in minutes", a.minutes, ui.FieldSpec { w: fixed(45.0), h: fixed(23.0), style: field_st }) { move t => usage.Msg.Minutes { text: t } }
+            v.on_key(.Enter, ui.Mods {}, .Save)
+            v.text("unit", "min", ink(mut v, BODY, PLAIN, muted()))
+        }
+        switch(mut v, "compact", "Compact", "", a.draft.compact, .Compact)
+        switch(mut v, "on-top", "Always on top", "", a.draft.always_on_top, .OnTop)
+        switch(mut v, "desktops", "All desktops", "Off keeps it on the desktop where you open it", a.draft.all_desktops, .Desktops)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: padding(0.0, 2.0, 0.0, 0.0) }) { mut v =>
+            let save_st = v.style(ui.Style {
+                font: font(BODY, STRONG), color: .Some(bg()), bg: .Some(text()), radius: 5.0, pad: padding(11.0, 5.0, 11.0, 5.0)
+            })
+            v.button_styled("save", "Save", save_st, .Save)
+            let cancel_st = v.style(ui.Style {
+                font: font(BODY, PLAIN), color: .Some(text()), border: .Some(edge()), border_w: 1.0, radius: 5.0
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(track()), pad: padding(11.0, 5.0, 11.0, 5.0)
+            })
+            v.button_styled("cancel", "Cancel", cancel_st, .Cancel)
+        }
+        let quit_st = v.style(ui.Style {
+            font: font(SMALL, PLAIN), color: .Some(muted()), hover_color: .Some(text()), bg: .Some(ui.Color.clear())
+            pad: padding(0.0, 0.0, 0.0, 0.0)
+        })
+        v.button_styled("quit", "Quit Usage Stats", quit_st, .Quit)
+    }
+}
+
+/// A labelled switch. A click anywhere on the row flips it.
+fn switch(mut v: ui.View<usage.Msg>, key: str, label: str, note: str, on: bool, which: usage.Switch) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 24.0, gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(usage.Msg.Flip { which })
+        v.describe_switch(on)
+        v.col("texts", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("label", label, ink(mut v, BODY, PLAIN, text()))
+            if note != "" { v.text("note", note, ink(mut v, SMALL, PLAIN, muted())) }
+        }
+        let rail = v.style(ui.Style { bg: .Some(if on { good() } else { track() }), border: .Some(if on { good() } else { edge() }), border_w: 1.0, radius: 8.5 })
+        v.stack("rail", ui.Box { w: fixed(30.0), h: fixed(17.0), style: rail }) { mut v =>
+            let at = v.spring("knob", if on { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+            bar_part(mut v, "knob", 2.0 + 13.0 * at, 2.0, 13.0, 13.0, 6.5, if on { bg() } else { muted() })
+        }
+    }
+}
+
+// ---- Tooltip ----
+
+priv const TIP_WIDTH: f32 = 240.0
+
+/// Below its box, or above it when there is no room, and always inside the window.
+fn tooltip(t: usage.Tip, mut v: ui.View<usage.Msg>) {
+    let f = font(SMALL, PLAIN)
+    let widest = std.f32.min(TIP_WIDTH, v.width() - 8.0) - 14.0
+    let w: f32 = 0.0
+    let rows: f32 = 0.0
+    for part in t.text.split("\n") {
+        let need = v.measure_text(part, f) + 1.0
+        w = std.f32.max(w, std.f32.min(need, widest))
+        rows += std.f32.ceil(need / widest)
+    }
+    let h = rows * 15.0 + 8.0
+    let below = t.y + t.h + 4.0
+    let y = if below + h <= v.height() - 2.0 { below } else { std.f32.max(t.y - h - 4.0, 2.0) }
+    let x = std.f32.max(std.f32.min(t.x, v.width() - w - 14.0 - 4.0), 4.0)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, style: layer, pad: padding(x, y, 0.0, 0.0) }) { mut v =>
+        v.decorative()
+        let chip = v.style(ui.Style { bg: .Some(track()), border: .Some(edge()), border_w: 1.0, radius: 4.0 })
+        v.col("chip", ui.Box { w: fixed(w + 14.0), h: .Hug, style: chip, pad: padding(7.0, 4.0, 7.0, 4.0) }) { mut v =>
+            v.text_box("text", t.text, .Fill, .Hug, ink(mut v, SMALL, PLAIN, text()))
+        }
+    }
+}

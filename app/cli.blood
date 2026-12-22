@@ -1,0 +1,215 @@
+/// `usage-stats status` and `usage-stats help`: print and exit, without a window.
+namespace usage
+
+pub const HELP: str = """
+    usage-stats: Claude Code and OpenCode usage limits.
+
+    Usage:
+      usage-stats                     start the tray app
+      usage-stats status [flags]      print the limits and exit (no window)
+
+    Flags for status:
+      --json             print JSON (schema below) instead of text
+      --max-age DURATION reuse numbers younger than this (default: the app's
+                         refresh interval; minimum 1m)
+      --cached           never contact the services; print what is cached
+
+    status shares its cache and rate-limit back-off with the running app
+    (~/.cache/usage-stats/state.json), so calling it often does not add
+    requests: numbers younger than --max-age, or a service waiting after a
+    rate limit, come from the cache.
+
+    Exit codes: 0 numbers printed, 1 no numbers for any service, 2 bad
+    arguments.
+
+    A service whose CLI isn't installed is left out; one that is installed
+    but not signed in has "status": "unconfigured" and a "message".
+
+    JSON: {"schema":1, "generatedAt", "providers":[{"id", "name", "plan"?,
+    "status": "ok"|"error"|"unconfigured", "message"?, "stale", "asOf",
+    "nextReadAt", "limits":[{"id", "label", "window":
+    "five_hour"|"weekly"|"monthly", "percentUsed", "level":
+    "normal"|"warning"|"critical", "resetsAt", "resetsInSeconds", "note"?}],
+    "limitResets"?:{"available", "firstExpiry"}, "balances"?:[{"label",
+    "amount", "currency"}]}]}   (? = left out when empty)
+    See llms.txt for what each field means.
+
+    """
+
+/// The version of the JSON shape. Raise it on breaking changes.
+priv const SCHEMA: i64 = 1
+
+/// What the arguments ask for.
+@derive(Eq)
+pub enum Command {
+    App { autostarted: bool }
+    Status { json: bool, cached: bool, max_age: Option<i64> }
+    Help
+    /// Bad arguments, with the message for the user.
+    Wrong { why: str }
+}
+
+pub fn parse_args(args: Vec<str>) -> usage.Command {
+    if args.is_empty() { return .App { autostarted: false } }
+    if args[0] == "--autostart" { return .App { autostarted: true } }
+    if args[0] == "help" || args[0] == "-h" || args[0] == "--help" { return .Help }
+    if args[0] != "status" { return .Wrong { why: "unknown command \"${args[0]}\"" } }
+    let json = false
+    let cached = false
+    let max_age: Option<i64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg == "--json" || arg == "-json" { json = true; continue }
+        if arg == "--cached" || arg == "-cached" { cached = true; continue }
+        let value = if arg.starts_with("--max-age=") { arg["--max-age=".len()..arg.len()].clone() }
+            else if arg != "--max-age" && arg != "-max-age" { return .Wrong { why: "unknown flag $arg" } }
+            else if i < args.len() { i += 1; args[i - 1].clone() }
+            else { return .Wrong { why: "--max-age needs a duration, such as 5m" } }
+        max_age = usage.parse_duration(value)
+        if max_age is .None { return .Wrong { why: "\"$value\" isn't a duration, such as 5m" } }
+    }
+    .Status { json, cached, max_age }
+}
+
+/// Prints to stdout. A reader that is gone, such as `head`, isn't an error.
+pub fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+
+/// Prints the numbers and returns the exit code: 0 with numbers, 1 without any.
+pub fn run_status(json: bool, cached: bool, max_age: Option<i64>) -> u8 needs { std.sys.Host } {
+    let config = usage.Config.load()
+    let source = usage.Source.from_env()
+    let interval = config.settings.interval()
+    let p = usage.Poller.new(source, interval, usage.cache_path(source), usage.Time.now())
+    p.collect(std.num.max(max_age ?? interval, usage.MANUAL_GAP), cached)
+    let snap = p.snapshot()
+    let out = usage.CliSnapshot.of(snap, usage.Time.now())
+    if json {
+        say("${std.json.format_pretty(std.json.encode(out)) ?? "{}"}\n")
+    } else {
+        say(status_text(out, snap.checked))
+    }
+    for r in out.providers { if !r.limits.is_empty() || !r.balances.is_empty() { return 0 } }
+    1
+}
+
+// ---- The JSON shape: a stable contract for scripts and agents ----
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct CliSnapshot { pub schema: i64, pub generated_at: usage.Time, pub providers: Vec<usage.CliReport> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct CliReport {
+    pub id: str
+    pub name: str
+    @std.Json(omit_empty) pub plan: str
+    pub status: usage.Status
+    @std.Json(omit_empty) pub message: str
+    /// This read failed and the numbers are from `as_of`.
+    pub stale: bool
+    pub as_of: usage.Time
+    pub next_read_at: usage.Time
+    pub limits: Vec<usage.CliLimit>
+    @std.Json(omit_empty) pub limit_resets: Option<usage.CliResets>
+    @std.Json(omit_empty) pub balances: Vec<usage.Balance>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct CliLimit {
+    pub id: str
+    pub label: str
+    pub window: usage.Window
+    pub percent_used: Option<f64>
+    pub level: usage.Level
+    pub resets_at: Option<usage.Time>
+    pub resets_in_seconds: Option<i64>
+    @std.Json(omit_empty) pub note: str
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct CliResets { pub available: i64, pub first_expiry: Option<usage.Time> }
+
+pub fn CliSnapshot.of(snap: usage.Snapshot, now: usage.Time) -> usage.CliSnapshot {
+    let providers: Vec<usage.CliReport> = []
+    for r in snap.reports {
+        let limits: Vec<usage.CliLimit> = []
+        for l in r.limits.items {
+            let next = l.next_reset(now)
+            limits.push(usage.CliLimit {
+                id: l.id.clone()
+                label: l.label.clone()
+                window: l.window
+                percent_used: l.percent
+                level: l.level
+                resets_at: next
+                resets_in_seconds: if next is .Some(at) { .Some(std.num.max((at.ns - now.ns) / SECOND, 0)) } else { .None }
+                note: l.note.clone()
+            })
+        }
+        let resets: Option<usage.CliResets> = .None
+        if r.resets is .Some(c) && c.eligible {
+            let (available, first_expiry) = c.available(now)
+            resets = .Some(usage.CliResets { available, first_expiry })
+        }
+        providers.push(usage.CliReport {
+            id: r.id.clone()
+            name: r.name.clone()
+            plan: r.plan.clone()
+            status: r.status
+            message: r.message.clone()
+            stale: r.stale()
+            as_of: r.updated_at
+            next_read_at: r.next_at
+            limits: move limits
+            limit_resets: move resets
+            balances: r.balances.items.clone()
+        })
+    }
+    usage.CliSnapshot { schema: SCHEMA, generated_at: now, providers: move providers }
+}
+
+// ---- Text ----
+
+pub fn status_text(s: usage.CliSnapshot, checked: bool) -> str needs { std.sys.Clock } {
+    if s.providers.is_empty() {
+        return if checked { "Neither Claude Code nor OpenCode was found on this machine.\n" }
+            else { "No usage data yet. Run without --cached, or start the app.\n" }
+    }
+    let out = ""
+    for r in s.providers {
+        if out != "" { out.push("\n") }
+        out.push(r.name)
+        if r.plan != "" { out.push(" (${r.plan})") }
+        if r.stale { out.push(", as of ${usage.clock(r.as_of)}") }
+        out.push("\n")
+        if r.message != "" { out.push("  ${r.message}\n") }
+        let width: u64 = 0
+        for l in r.limits { width = std.num.max(width, l.label.len()) }
+        for l in r.limits { out.push("  ${limit_text(l, width)}\n") }
+        if r.limit_resets is .Some(c) {
+            out.push("  Limit resets: ${c.available}")
+            if c.available > 0 && c.first_expiry is .Some(at) { out.push(", use by ${usage.day(at)}") }
+            out.push("\n")
+        }
+        for b in r.balances { out.push("  ${b.label} balance: ${usage.money(b.amount, b.currency, false)}\n") }
+    }
+    out
+}
+
+priv fn limit_text(l: usage.CliLimit, width: u64) -> str needs { std.sys.Clock } {
+    let percent = if l.percent_used is .Some(p) { "${usage.whole(p)}%" } else { "—" }
+    let line = l.label.clone()
+    for _ in l.label.len()..width { line.push(" ") }
+    // The dash is one column wide and three bytes long.
+    let columns: u64 = if l.percent_used is .None { 1 } else { percent.len() }
+    for _ in columns..5 { line.push(" ") }
+    line.push(percent)
+    if l.resets_at is .Some(at) {
+        let left = l.resets_in_seconds ?? 0
+        let when = "${usage.day(at)} ${usage.clock(at)}"
+        line.push(if left > 0 { "  resets $when (in ${usage.span(left)})" } else { "  reset at $when" })
+    } else if l.note != "" { line.push("  ${l.note}") }
+    line
+}

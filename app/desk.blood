@@ -1,0 +1,391 @@
+/// Everything the app does outside its window: the D-Bus connection with the tray, KWin, reading
+/// the services, the config file and the browser. It runs between two turns of the window's loop.
+namespace usage
+
+/// How long to look for a window that was just shown, and how often.
+priv const FIND_WAIT: i64 = 3 * SECOND
+pub const FIND_EVERY: i64 = 80000000
+
+pub struct Desk {
+    pub poller: usage.Poller
+    pub bus: Option<usage.Bus> = .None
+    pub tray: usage.Tray
+    /// Runs KWin scripts under different names.
+    priv runs: i64 = 0
+    /// Set while the window isn't placed yet, for example right after it is shown.
+    pub placing: Option<bool> = .None
+    priv place_until: usage.Time = usage.Time {}
+    /// True until the first show: the window goes back to the desktop it was pinned to, instead of
+    /// the one the user is on.
+    priv return_home: bool = true
+    /// The process that reads the services, 0 when none does.
+    pub reader: i32 = 0
+    /// Browser launchers that may still run.
+    priv openers: Vec<i32> = []
+    pub quit: bool = false
+}
+
+pub fn Desk.new(config: usage.Config, source: usage.Source, now: usage.Time) -> usage.Desk needs { std.sys.Env } {
+    let interval = config.settings.interval()
+    usage.Desk {
+        poller: usage.Poller.new(source, interval, usage.cache_path(source), now)
+        tray: usage.Tray { settings: config.settings }
+    }
+}
+
+priv fn log(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("usage-stats: $what") }
+
+// ---- D-Bus ----
+
+/// Connects and claims the app's name. False when the app already runs: that one shows its window.
+pub fn Desk.connect(mut d: usage.Desk) -> bool needs { std.sys.Host, std.os.Libc, Socket } {
+    let opened = try {
+        let b = usage.Bus.open()?
+        let w = usage.Wire {}
+        w.str(usage.SERVICE)
+        // Fail when the name is taken, don't wait in line for it.
+        w.u32(4)
+        let claim = usage.bus_call("RequestName")
+        claim.signature = "su"
+        claim.body = move w.data
+        let answer = b.call(move claim)?.reader()
+        if answer.u32() == 3 {
+            let _ = b.call(usage.Message { kind: .Call, to: usage.SERVICE.clone(), path: "/", interface: usage.SERVICE.clone(), member: "Show" })?
+            return false
+        }
+        // The panel, or its tray, may start later or restart.
+        let rule = usage.Wire {}
+        rule.str("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='${usage.WATCHER}'")
+        let watch = usage.bus_call("AddMatch")
+        watch.signature = "s"
+        watch.body = move rule.data
+        let _ = b.call(move watch)?
+        let _ = b.send(usage.register_call(b.name))?
+        move b
+    } catch {
+        usage.BusDown { why } => {
+            log("no tray: $why")
+            return true
+        }
+    }
+    d.bus = .Some(move opened)
+    true
+}
+
+/// Answers what arrived on the bus, and passes on what the user asked for in the tray.
+pub fn Desk.listen(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Socket } {
+    let wishes: Vec<usage.Wish> = []
+    let problem = try {
+        if d.bus is .Some(b) { serve(mut b, d.tray, mut wishes)? }
+        ""
+    } catch { usage.BusDown { why } => why }
+    if problem != "" { d.drop_bus(problem) }
+    for w in wishes {
+        match w {
+            .Toggle => a.actions.push(.Toggle)
+            .Show => a.actions.push(.Show)
+            .Refresh => a.actions.push(.Refresh)
+            .ResetSize => a.reset_size()
+            .FlipCompact => a.flip_setting(.Compact)
+            .FlipOnTop => a.flip_setting(.OnTop)
+            .FlipDesktops => a.flip_setting(.Desktops)
+            .Quit => a.actions.push(.Quit)
+        }
+        a.refresh_screen()
+    }
+}
+
+priv fn serve(mut b: usage.Bus, tray: usage.Tray, mut wishes: Vec<usage.Wish>) needs { Socket } fails { usage.BusDown } {
+    while b.next()? is .Some(m) {
+        if m.kind is .Call {
+            let (reply, wish) = tray.answer(m)
+            if !m.quiet { let _ = b.send(move reply)? }
+            if wish is .Some(w) { wishes.push(w) }
+        } else if m.kind is .Signal && m.member == "NameOwnerChanged" {
+            let r = m.reader()
+            let _ = r.str()
+            let _ = r.str()
+            if r.str() != "" { let _ = b.send(usage.register_call(b.name))? }
+        }
+    }
+}
+
+/// The session is ending, or the bus misbehaves. The window keeps working without the tray.
+priv fn Desk.drop_bus(mut d: usage.Desk, why: str) needs { std.sys.Stdio, Socket } {
+    log("D-Bus: $why")
+    if d.bus is .Some(b) { b.close() }
+    d.bus = .None
+}
+
+priv fn Desk.emit(mut d: usage.Desk, signals: Vec<usage.Message>) needs { std.sys.Stdio, Socket } {
+    let problem = try {
+        if d.bus is .Some(b) { for m in signals { let _ = b.send(m.clone())? } }
+        ""
+    } catch { usage.BusDown { why } => why }
+    if problem != "" { d.drop_bus(problem) }
+}
+
+// ---- Placing the window ----
+
+/// Runs a KWin script on the app's window. Fails when KWin doesn't answer, such as on another
+/// desktop environment.
+priv fn Desk.kwin(mut d: usage.Desk, o: usage.Placing) -> usage.Placed
+needs { std.sys.Host, Socket } fails { usage.BusDown } {
+    d.runs += 1
+    let token = "${d.runs}"
+    if d.bus is .Some(b) { usage.run_kwin(mut b, o, token)? } else { fail usage.BusDown { why: "no D-Bus" } }
+}
+
+/// The window as KWin sees it now, or none when KWin doesn't know it.
+priv fn Desk.whereabouts(mut d: usage.Desk) -> Option<usage.Placed> needs { std.sys.Host, Socket } {
+    try {
+        let p = d.kwin(usage.Placing {})?
+        if p.found { .Some(p) } else { .None }
+    } catch {
+        usage.BusDown { why } => {
+            log("window manager: $why")
+            .None
+        }
+    }
+}
+
+/// Starts placing the window: keep above, the desktops, and with `restore` where the user left it.
+priv fn Desk.place(mut d: usage.Desk, restore: bool) needs { std.sys.Clock } {
+    let already = d.placing ?? false
+    d.placing = .Some(restore || already)
+    d.place_until = usage.Time.now().plus(FIND_WAIT)
+}
+
+/// Tries to place the window. KWin doesn't know it until it has drawn, so this may take a few
+/// turns.
+pub fn Desk.try_place(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Socket } {
+    let .Some(restore) = d.placing else { return }
+    let set = a.config.settings
+    let win = a.config.window.clone()
+    let o = usage.Placing { apply: true, above: set.always_on_top, all: set.all_desktops }
+    if restore && d.return_home { o.desktop = win.desktop_id }
+    if restore && win.x is .Some(x) && win.y is .Some(y) {
+        o.move_to = true
+        o.x = x
+        o.y = y
+    }
+    let problem = ""
+    let placed = try { d.kwin(o)? } catch {
+        usage.BusDown { why } => {
+            problem = why
+            usage.Placed {}
+        }
+    }
+    if !placed.found {
+        // At login the window can be up before KWin runs scripts.
+        if usage.Time.now().ns > d.place_until.ns {
+            d.placing = .None
+            if problem != "" { log("window manager: $problem") }
+        }
+        return
+    }
+    d.placing = .None
+    if restore { d.return_home = false }
+    if !set.all_desktops && placed.on.len() == 1 {
+        a.config.window.desktop_id = placed.on[0].clone()
+        a.config.save_window()
+    }
+}
+
+/// Reads the window's position from KWin: a Wayland client isn't told when it is moved.
+pub fn Desk.save_position(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Socket } {
+    if !a.visible || !(d.placing is .None) { return }
+    let .Some(p) = d.whereabouts() else { return }
+    let win = a.config.window
+    if win.x == .Some(p.x) && win.y == .Some(p.y) { return }
+    a.config.window.x = .Some(p.x)
+    a.config.window.y = .Some(p.y)
+    a.config.save_window()
+}
+
+pub fn Desk.show(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host } {
+    a.visible = true
+    a.size_set_at = usage.Time.now()
+    a.config.window.visible = true
+    a.config.save_window()
+    d.place(true)
+    a.refresh_screen()
+}
+
+priv fn Desk.hide(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Socket } {
+    d.save_position(mut a)
+    a.visible = false
+    a.tip = .None
+    a.config.window.visible = false
+    a.config.save_window()
+    d.placing = .None
+    a.changes += 1
+}
+
+priv fn Desk.toggle(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Socket } {
+    if !a.visible {
+        d.show(mut a)
+        return
+    }
+    // On another desktop: bring it here instead of hiding it.
+    if d.whereabouts() is .Some(p) && !p.on_current() {
+        d.place(false)
+        return
+    }
+    d.hide(mut a)
+}
+
+// ---- Reading the services ----
+
+/// Starts reading the services that are older than `max_age`. A child process does it, a
+/// `usage-stats status` like any other, so the window never waits for the network.
+priv fn Desk.read(mut d: usage.Desk, mut a: usage.App, max_age: i64) needs { std.sys.Host } {
+    if d.reader != 0 { return }
+    if !(d.poller.source is .Real) {
+        d.poller.fetch(d.poller.older_than(max_age, usage.Time.now()))
+        d.show_numbers(mut a)
+        return
+    }
+    // This binary, also when its file was replaced by a newer one.
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = ["status", "--json", "--max-age", "${max_age / SECOND}s"]
+    d.reader = launch(cmd, .Inherit)
+    if d.reader == 0 { d.put_off(usage.Time.now()) }
+    a.snap.refreshing = d.reader != 0
+    a.refresh_screen()
+}
+
+/// No read before another interval has passed, for the services that are due.
+priv fn Desk.put_off(mut d: usage.Desk, now: usage.Time) {
+    for s in mut d.poller.slots {
+        if s.at.next.ns <= now.ns { s.at.next = now.plus(d.poller.interval) }
+    }
+}
+
+/// Takes over the numbers when the reader is done.
+pub fn Desk.finish_read(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Children } {
+    if d.reader == 0 || !has_ended(d.reader) { return }
+    d.reader = 0
+    d.poller.merge_cache()
+    d.put_off(usage.Time.now())
+    a.snap.refreshing = false
+    d.show_numbers(mut a)
+}
+
+/// Hands the poller's numbers to the window and the tray.
+pub fn Desk.show_numbers(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host } {
+    a.snap = d.poller.snapshot()
+    a.snap.refreshing = d.reader != 0
+    a.refresh_screen()
+}
+
+/// The user asked for new numbers. A service read in the last minute, or waiting after a rate
+/// limit, is skipped, and the title bar says when it is read next.
+priv fn Desk.refresh(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host } {
+    d.poller.merge_cache()
+    let now = usage.Time.now()
+    let due = d.poller.older_than(usage.MANUAL_GAP, now)
+    let skipped: Vec<str> = []
+    for i in 0..d.poller.slots.len() {
+        if due.contains(i) { continue }
+        if d.poller.slots[i].report is .Some(r) && !(r.status is .NotInstalled) {
+            skipped.push("${r.short_name} at ${usage.clock(r.next_at)}")
+        }
+    }
+    if !skipped.is_empty() { a.note("Next read: ${std.text.join(skipped, ", ")}") }
+    if !due.is_empty() { d.read(mut a, usage.MANUAL_GAP) }
+    d.show_numbers(mut a)
+}
+
+// ---- One turn ----
+
+/// Does what the window and the tray asked for, and what is due.
+pub fn Desk.turn(mut d: usage.Desk, mut a: usage.App) needs { std.sys.Host, Socket, Children } {
+    d.listen(mut a)
+    let numbers_changed = d.reader != 0
+    d.finish_read(mut a)
+    numbers_changed = numbers_changed && d.reader == 0
+    let actions = std.mem.replace(mut a.actions, [])
+    for one in actions {
+        match one {
+            .Toggle => d.toggle(mut a)
+            .Show => d.show(mut a)
+            .Hide => d.hide(mut a)
+            .Place { restore } => d.place(restore)
+            .Refresh => d.refresh(mut a)
+            .Settings => {
+                a.config.save()
+                d.emit(d.tray.set_settings(a.config.settings))
+                if d.poller.interval != a.config.settings.interval() {
+                    d.poller.set_interval(a.config.settings.interval())
+                    d.show_numbers(mut a)
+                }
+            }
+            .Open { url } => {
+                let cmd = std.sys.command("xdg-open")
+                cmd.args = [url.clone()]
+                let pid = launch(cmd, .Null)
+                if pid != 0 { d.openers.push(pid) }
+            }
+            // The main loop has the window's handle, see main.blood.
+            .Grab => a.actions.push(.Grab)
+            .Quit => {
+                d.save_position(mut a)
+                usage.disable_autostart()
+                d.quit = true
+            }
+        }
+    }
+    let now = usage.Time.now()
+    if d.poller.next().ns <= now.ns && d.reader == 0 {
+        // Another process may have read them already.
+        d.poller.merge_cache()
+        if d.poller.next().ns <= now.ns { d.read(mut a, d.poller.interval) } else { d.show_numbers(mut a) }
+        numbers_changed = numbers_changed || !(d.poller.source is .Real)
+    }
+    if a.save_size_at is .Some(at) && at.ns <= now.ns {
+        a.save_size_at = .None
+        a.config.save_window()
+    }
+    d.openers.retain({ pid => !has_ended(pid) })
+    d.emit(d.tray.show(a.snap))
+    d.try_place(mut a)
+    if numbers_changed { d.save_position(mut a) }
+}
+
+// ---- Other programs ----
+
+extern service Children {
+    fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid"
+}
+
+/// Starts a program that may outlive the app. Returns its process id, or 0 when it can't start.
+/// It must be waited for with `has_ended`.
+priv fn launch(cmd: std.sys.Command, errors: std.sys.Stream) -> i32 needs { std.sys.Process, std.sys.Stdio } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: errors.clone(), own_group: true, reset_sigpipe: true, detached: true
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match move child.detach() {
+            .Ok(pid) => pid.to_i32()
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                child.abort()
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("starting ${cmd.program}: $kind")
+            0
+        }
+    }
+}
+
+/// Whether the process is done. Clears it from the process table then.
+priv fn has_ended(pid: i32) -> bool needs { Children } {
+    let status: i32 = 0
+    let without_waiting: i32 = 1
+    Children.waitpid(pid, mut status, without_waiting) != 0
+}

@@ -1,0 +1,129 @@
+/// Window state that a Wayland client can't set itself: keep above, skip the taskbar and Alt+Tab,
+/// the virtual desktops and the position. The app loads one-shot KWin scripts over D-Bus. Each
+/// script reports the window's state back with a D-Bus call.
+namespace usage
+
+priv const KWIN: str = "org.kde.KWin"
+
+/// What a script changes. The default only reads the state.
+@derive(std.Json)
+pub struct Placing {
+    /// Sets keep above, skip taskbar, pager and Alt+Tab, and the desktops.
+    pub apply: bool = false
+    pub above: bool = false
+    pub all: bool = false
+    /// The desktop to pin the window to. Empty, or when `all`, the one the user is on.
+    pub desktop: str = ""
+    /// Moves the window to `x`, `y` when that is on a screen.
+    pub move_to: bool = false
+    pub x: i64 = 0
+    pub y: i64 = 0
+}
+
+/// What KWin says about the window.
+@derive(Eq, std.Json)
+pub struct Placed {
+    pub found: bool = false
+    pub x: i64 = 0
+    pub y: i64 = 0
+    /// The desktop the user is on.
+    pub current: str = ""
+    pub all: bool = false
+    /// The desktops the window is on.
+    pub on: Vec<str> = []
+}
+
+/// The user can see the window on the desktop they are on.
+pub fn Placed.on_current(p: usage.Placed) -> bool { p.all || p.on.contains(p.current) }
+
+priv const SCRIPT: str = """
+    let found = null;
+    for (const w of workspace.windowList()) {
+      if (w.pid !== pid || !w.normalWindow) continue;
+      if (opts.apply) {
+        w.keepAbove = opts.above;
+        w.skipTaskbar = true;
+        w.skipPager = true;
+        w.skipSwitcher = true;
+        if (opts.all) {
+          w.onAllDesktops = true;
+        } else {
+          let target = workspace.currentDesktop;
+          for (const d of workspace.desktops) if (d.id === opts.desktop) target = d;
+          w.desktops = [target];
+        }
+      }
+      if (opts.move_to) {
+        // Only to a place that is on a connected screen (monitors change).
+        const f = w.frameGeometry;
+        const onScreen = workspace.screens.some(s => {
+          const g = s.geometry;
+          return opts.x + 40 > g.x && opts.x < g.x + g.width - 40 &&
+                 opts.y >= g.y && opts.y < g.y + g.height - 20;
+        });
+        if (onScreen) w.frameGeometry = {x: opts.x, y: opts.y, width: f.width, height: f.height};
+      }
+      const f = w.frameGeometry;
+      found = {found: true, x: Math.round(f.x), y: Math.round(f.y),
+               current: workspace.currentDesktop.id, all: w.onAllDesktops, on: w.desktops.map(d => d.id)};
+    }
+    if (!found) found = {found: false, current: workspace.currentDesktop.id};
+    callDBus(name, "/wm", "local.usagestats.WM", "Report", token, JSON.stringify(found));
+
+    """
+
+/// Runs a script and returns the state KWin reports. `token` must differ from run to run.
+pub fn run_kwin(mut b: usage.Bus, o: usage.Placing, token: str) -> usage.Placed
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, Socket } fails { usage.BusDown } {
+    let pid = std.sys.Process.pid()
+    let name = "usage-stats-$pid-$token"
+    let dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = "$dir/$name.js"
+    let source = "const pid = $pid;\nconst opts = ${std.json.encode(o)};\nconst name = \"${b.name}\";\nconst token = \"$token\";\n$SCRIPT"
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(source))? } catch {
+        std.sys.IoError { kind, .. } => fail usage.BusDown { why: "writing the KWin script: $kind" }
+    }
+    defer { let _ = try std.sys.Fs.remove(path) }
+
+    let w = usage.Wire {}
+    w.str(path)
+    w.str(name)
+    let loaded = b.call(kwin_call("/Scripting", "org.kde.kwin.Scripting", "loadScript", "ss", move w.data))?.reader()
+    let id = loaded.i32()
+    if id < 0 { fail usage.BusDown { why: "KWin refused the script" } }
+    let placed = try report_of(mut b, id, token)
+    let u = usage.Wire {}
+    u.str(name)
+    let unload = kwin_call("/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s", move u.data)
+    unload.quiet = true
+    let _ = b.send(move unload)?
+    placed?
+}
+
+priv fn report_of(mut b: usage.Bus, id: i32, token: str) -> usage.Placed
+needs { std.sys.Clock, Socket } fails { usage.BusDown } {
+    let _ = b.call(kwin_call("/Scripting/Script$id", "org.kde.kwin.Script", "run", "", []))?
+    let m = b.wait_for(2 * SECOND, { q => is_report(q, token) })?
+    let r = m.reader()
+    let _ = r.str()
+    let text = r.str()
+    if !m.quiet {
+        let _ = b.send(usage.Message { kind: .Reply, to: m.sender.clone(), reply_to: m.serial })?
+    }
+    try { std.json.decode<usage.Placed>(text)? } catch {
+        std.json.Bad { .. } => fail usage.BusDown { why: "unreadable KWin report" }
+    }
+}
+
+priv fn is_report(m: usage.Message, token: str) -> bool {
+    if !(m.kind is .Call) || m.member != "Report" { return false }
+    let r = m.reader()
+    r.str() == token
+}
+
+priv fn kwin_call(path: str, interface: str, member: str, signature: str, move body: Vec<u8>) -> usage.Message {
+    usage.Message {
+        kind: .Call, to: KWIN.clone(), path: path.clone(), interface: interface.clone(), member: member.clone()
+        signature: signature.clone(), body: move body
+    }
+}

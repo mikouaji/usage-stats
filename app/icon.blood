@@ -1,0 +1,80 @@
+/// The tray icon: two rings, one per service. The outer ring fills with the Claude 5-hour usage, the
+/// inner one with the OpenCode 5-hour usage, each in the colour of its own level.
+namespace usage
+
+@derive(Copy, Eq, Show)
+pub enum Ring {
+    /// The service isn't installed, so it has no ring.
+    Hidden
+    /// Only the track.
+    NoData
+    /// How much of the ring to fill, 0 to 1.
+    Filled { part: f64, level: usage.Level }
+}
+
+@derive(Copy)
+priv struct Ink { priv r: f64, priv g: f64, priv b: f64, priv a: f64 }
+
+// The app's colours, see theme.blood.
+priv const TRACK: Ink = Ink { r: 161.0, g: 169.0, b: 177.0, a: 0.44 }
+
+priv fn level_ink(l: usage.Level) -> Ink {
+    match l {
+        .Normal => Ink { r: 169.0, g: 211.0, b: 122.0, a: 1.0 }
+        .Warning => Ink { r: 246.0, g: 116.0, b: 0.0, a: 1.0 }
+        .Critical => Ink { r: 218.0, g: 68.0, b: 83.0, a: 1.0 }
+    }
+}
+
+/// Samples per pixel and axis, for smooth edges.
+priv const SAMPLES: i64 = 4
+
+/// The icon as `size * size` pixels of four bytes, alpha first, which is what the tray expects.
+pub fn rings(size: i64, outer: usage.Ring, inner: usage.Ring) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((size * size * 4).to_u64())
+    for y in 0..size {
+        for x in 0..size {
+            let a = ring_pixel(size, x, y, outer, 0.70, 0.98)
+            // The bands don't touch, so a pixel belongs to one of them at most.
+            let ink = if a is .Some(i) { i } else { ring_pixel(size, x, y, inner, 0.30, 0.58) ?? Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+            out.push(channel(ink.a * 255.0))
+            out.push(channel(ink.r))
+            out.push(channel(ink.g))
+            out.push(channel(ink.b))
+        }
+    }
+    out
+}
+
+priv fn channel(v: f64) -> u8 { std.f64.floor(v + 0.5).to_u8() }
+
+/// A pixel of the ring between two radii, as shares of the half size. None outside of it.
+priv fn ring_pixel(size: i64, x: i64, y: i64, ring: usage.Ring, from: f64, to: f64) -> Option<Ink> {
+    if ring is .Hidden { return .None }
+    let half = size.to_f64() / 2.0
+    let step = 1.0 / SAMPLES.to_f64()
+    let track: f64 = 0.0
+    let fill: f64 = 0.0
+    for sy in 0..SAMPLES {
+        for sx in 0..SAMPLES {
+            let px = x.to_f64() + (sx.to_f64() + 0.5) * step - half
+            let py = y.to_f64() + (sy.to_f64() + 0.5) * step - half
+            let r = std.f64.sqrt(px * px + py * py) / half
+            if r < from || r > to { continue }
+            // Clockwise from 12 o'clock, 0 to 1.
+            let turn = std.f64.atan2(px, -py) / std.f64.TAU
+            if turn < 0.0 { turn += 1.0 }
+            if ring is .Filled { part, .. } && part > 0.0 && turn <= part { fill += step * step } else { track += step * step }
+        }
+    }
+    if track + fill == 0.0 { return .None }
+    let top = if ring is .Filled { level, .. } { level_ink(level) } else { TRACK }
+    let under = TRACK.a * track * (1.0 - fill)
+    let a = fill + under
+    .Some(Ink {
+        r: (top.r * fill + TRACK.r * under) / a
+        g: (top.g * fill + TRACK.g * under) / a
+        b: (top.b * fill + TRACK.b * under) / a
+        a
+    })
+}

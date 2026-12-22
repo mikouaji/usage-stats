@@ -1,0 +1,361 @@
+/// The tray icon and its menu, as the D-Bus objects that a panel such as Plasma's reads:
+/// `/StatusNotifierItem` (org.kde.StatusNotifierItem) and `/MenuBar` (com.canonical.dbusmenu).
+namespace usage
+
+pub const APP_NAME: str = "Usage Stats"
+priv const ITEM_PATH: str = "/StatusNotifierItem"
+priv const ITEM: str = "org.kde.StatusNotifierItem"
+priv const MENU_PATH: str = "/MenuBar"
+priv const MENU: str = "com.canonical.dbusmenu"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+/// Owned while the app runs. A second launch finds it and asks for the window over it.
+pub const SERVICE: str = "local.usagestats.app"
+pub const WATCHER: str = "org.kde.StatusNotifierWatcher"
+priv const ICON_SIZE: i64 = 64
+
+/// What the user asked for in the tray, or a second launch did.
+@derive(Copy, Eq, Show)
+pub enum Wish { Toggle, Show, Refresh, ResetSize, FlipCompact, FlipOnTop, FlipDesktops, Quit }
+
+pub struct Tray {
+    pub settings: usage.Settings
+    pub tip: str = "Reading your limits"
+    pub outer: usage.Ring = .NoData
+    pub inner: usage.Ring = .NoData
+}
+
+// The menu's entries by id, top to bottom. 4 and 8 are separators.
+priv const COMPACT: i32 = 5
+priv const ON_TOP: i32 = 6
+priv const DESKTOPS: i32 = 7
+
+priv fn entry_label(id: i32) -> str {
+    if id == 1 { "Toggle" } else if id == 2 { "Refresh now" } else if id == 3 { "Reset window size" }
+    else if id == COMPACT { "Compact" } else if id == ON_TOP { "Always on top" }
+    else if id == DESKTOPS { "Show on all desktops" } else if id == 9 { "Quit" } else { "" }
+}
+
+priv const LAST_ENTRY: i32 = 9
+
+priv fn entry_wish(id: i32) -> Option<usage.Wish> {
+    if id == 1 { .Some(.Toggle) } else if id == 2 { .Some(.Refresh) } else if id == 3 { .Some(.ResetSize) }
+    else if id == COMPACT { .Some(.FlipCompact) } else if id == ON_TOP { .Some(.FlipOnTop) }
+    else if id == DESKTOPS { .Some(.FlipDesktops) } else if id == 9 { .Some(.Quit) } else { .None }
+}
+
+priv fn Tray.checked(t: usage.Tray, id: i32) -> Option<bool> {
+    if id == COMPACT { .Some(t.settings.compact) } else if id == ON_TOP { .Some(t.settings.always_on_top) }
+    else if id == DESKTOPS { .Some(t.settings.all_desktops) } else { .None }
+}
+
+// ---- Icon and tooltip ----
+
+/// The rings: Claude outside, OpenCode inside. A service that isn't installed has none.
+pub fn tray_rings(s: usage.Snapshot) -> (usage.Ring, usage.Ring) {
+    let start: usage.Ring = if s.checked { .Hidden } else { .NoData }
+    let outer = start
+    let inner = start
+    for r in s.reports {
+        let ring: usage.Ring = .NoData
+        if r.five_hour() is .Some(at) {
+            let l = r.limits.items[at]
+            if l.percent is .Some(p) { ring = .Filled { part: std.f64.min(p / 100.0, 1.0), level: l.level } }
+        }
+        if r.id == "claude" { outer = ring } else { inner = ring }
+    }
+    (outer, inner)
+}
+
+/// One line per service with its 5-hour usage, such as `Claude 33%, resets 15:13`.
+pub fn tray_tooltip(s: usage.Snapshot) -> str needs { std.sys.Clock } {
+    if s.reports.is_empty() {
+        return if s.checked { "Neither Claude Code nor OpenCode found" } else { "Reading your limits" }
+    }
+    let out = ""
+    for r in s.reports {
+        if out != "" { out.push("\n") }
+        out.push(r.short_name)
+        let limit: Option<usage.Limit> = if r.five_hour() is .Some(at) { .Some(r.limits.items[at].clone()) } else { .None }
+        if limit is .Some(l) && l.percent is .Some(p) {
+            out.push(" ${usage.whole(p)}%")
+            if l.resets_at is .Some(at) { out.push(", resets ${usage.clock(at)}") }
+            else if l.note != "" { out.push(", ${l.note}") }
+            if r.stale() { out.push(" (as of ${usage.clock(r.updated_at)})") }
+        } else if r.status is .Unconfigured { out.push(": not signed in") }
+        else if r.status is .Ok { out.push(": no 5-hour limit") }
+        else { out.push(": no data") }
+    }
+    out
+}
+
+/// Shows new numbers. Returns the signals that make the panel read the item again.
+pub fn Tray.show(mut t: usage.Tray, s: usage.Snapshot) -> Vec<usage.Message> needs { std.sys.Clock } {
+    let signals: Vec<usage.Message> = []
+    let (outer, inner) = tray_rings(s)
+    if outer != t.outer || inner != t.inner {
+        t.outer = outer
+        t.inner = inner
+        signals.push(item_signal("NewIcon"))
+    }
+    let tip = tray_tooltip(s)
+    if tip != t.tip {
+        t.tip = tip
+        signals.push(item_signal("NewToolTip"))
+        // Plasma reads the whole item again on this one.
+        signals.push(item_signal("NewTitle"))
+    }
+    signals
+}
+
+/// Shows changed settings in the menu's check marks.
+pub fn Tray.set_settings(mut t: usage.Tray, s: usage.Settings) -> Vec<usage.Message> {
+    if t.settings == s { return [] }
+    t.settings = s
+    let w = usage.Wire {}
+    let items = w.begin(8)
+    for id in COMPACT..=DESKTOPS {
+        w.align(8)
+        w.i32(id)
+        t.entry_properties(id, mut w)
+    }
+    w.end(items)
+    let removed = w.begin(8)
+    w.end(removed)
+    [usage.Message {
+        kind: .Signal, path: MENU_PATH.clone(), interface: MENU.clone(), member: "ItemsPropertiesUpdated"
+        signature: "a(ia{sv})a(ias)", body: move w.data
+    }]
+}
+
+priv fn item_signal(member: str) -> usage.Message {
+    usage.Message { kind: .Signal, path: ITEM_PATH.clone(), interface: ITEM.clone(), member: member.clone() }
+}
+
+/// The call that puts the icon in the panel. Sent again when the panel restarts.
+pub fn register_call(name: str) -> usage.Message {
+    let w = usage.Wire {}
+    w.str(name)
+    usage.Message {
+        kind: .Call, to: WATCHER.clone(), path: "/StatusNotifierWatcher", interface: WATCHER.clone()
+        member: "RegisterStatusNotifierItem", signature: "s", body: move w.data, quiet: true
+    }
+}
+
+// ---- Answering calls ----
+
+/// The answer to a call from the panel, and what the user wants with it.
+pub fn Tray.answer(t: usage.Tray, m: usage.Message) -> (usage.Message, Option<usage.Wish>) {
+    let wish: Option<usage.Wish> = .None
+    let kind: usage.Kind = .Reply
+    let sig = ""
+    let w = usage.Wire {}
+    let r = m.reader()
+    let on_menu = m.path == MENU_PATH
+    if m.interface == PROPERTIES && m.member == "Get" {
+        let _ = r.str()
+        let name = r.str()
+        if t.property(on_menu, name, mut w) { sig = "v" } else { kind = .Failure }
+    } else if m.interface == PROPERTIES && m.member == "GetAll" {
+        sig = "a{sv}"
+        let all = w.begin(8)
+        for name in (if on_menu { menu_properties() } else { item_properties() }) {
+            w.align(8)
+            w.str(name)
+            let _ = t.property(on_menu, name, mut w)
+        }
+        w.end(all)
+    } else if m.member == "Introspect" {
+        sig = "s"
+        w.str(if on_menu { menu_xml() } else if m.path == ITEM_PATH { item_xml() } else { root_xml() })
+    } else if m.member == "Ping" {
+    } else if m.interface == SERVICE && m.member == "Show" {
+        wish = .Some(.Show)
+    } else if on_menu && m.member == "GetLayout" {
+        sig = "u(ia{sv}av)"
+        let parent = r.i32()
+        w.u32(1)
+        t.layout(parent, mut w)
+    } else if on_menu && m.member == "GetGroupProperties" {
+        sig = "a(ia{sv})"
+        let wanted: Vec<i32> = []
+        let end = r.u32().to_u64() + r.at
+        while r.at < end && !r.broken { wanted.push(r.i32()) }
+        let items = w.begin(8)
+        for id in 1..=LAST_ENTRY {
+            if !wanted.is_empty() && !wanted.contains(id) { continue }
+            w.align(8)
+            w.i32(id)
+            t.entry_properties(id, mut w)
+        }
+        w.end(items)
+    } else if on_menu && m.member == "Event" {
+        let id = r.i32()
+        if r.str() == "clicked" { wish = entry_wish(id) }
+    } else if on_menu && m.member == "EventGroup" {
+        sig = "ai"
+        let end = r.u32().to_u64()
+        r.align(8)
+        end += r.at
+        while r.at < end && !r.broken {
+            r.align(8)
+            let id = r.i32()
+            if r.str() == "clicked" { wish = entry_wish(id) }
+            let _ = r.skip("v")
+            let _ = r.u32()
+        }
+        let failed = w.begin(4)
+        w.end(failed)
+    } else if on_menu && m.member == "AboutToShow" {
+        sig = "b"
+        w.bool(false)
+    } else if on_menu && m.member == "AboutToShowGroup" {
+        sig = "aiai"
+        for _ in 0..2 {
+            let none = w.begin(4)
+            w.end(none)
+        }
+    } else if m.path == ITEM_PATH && m.member == "Activate" {
+        wish = .Some(.Toggle)
+    } else if m.path == ITEM_PATH && (m.member == "ContextMenu" || m.member == "SecondaryActivate" || m.member == "Scroll") {
+    } else { kind = .Failure }
+    if kind is .Failure {
+        sig = "s"
+        w.data.clear()
+        w.str("No ${m.interface}.${m.member} on ${m.path}")
+    }
+    let reply = usage.Message { kind, to: m.sender.clone(), reply_to: m.serial, signature: sig, body: move w.data }
+    (move reply, wish)
+}
+
+priv fn item_properties() -> Vec<str> {
+    ["Category", "Id", "Title", "Status", "IconName", "IconPixmap", "ToolTip", "ItemIsMenu", "Menu"]
+}
+
+priv fn menu_properties() -> Vec<str> { ["Version", "TextDirection", "Status", "IconThemePath"] }
+
+/// Writes a property as a variant. False when there is no such property.
+priv fn Tray.property(t: usage.Tray, on_menu: bool, name: str, mut w: usage.Wire) -> bool {
+    if on_menu {
+        if name == "Version" { w.sig("u"); w.u32(3) }
+        else if name == "TextDirection" { w.variant_str("ltr") }
+        else if name == "Status" { w.variant_str("normal") }
+        else if name == "IconThemePath" {
+            w.sig("as")
+            let none = w.begin(4)
+            w.end(none)
+        } else { return false }
+        return true
+    }
+    if name == "Category" { w.variant_str("ApplicationStatus") }
+    else if name == "Id" { w.variant_str("usage-stats") }
+    else if name == "Title" { w.variant_str(APP_NAME) }
+    else if name == "Status" { w.variant_str("Active") }
+    else if name == "IconName" { w.variant_str("") }
+    else if name == "IconPixmap" {
+        w.sig("a(iiay)")
+        t.icon(mut w)
+    } else if name == "ToolTip" {
+        w.sig("(sa(iiay)ss)")
+        w.align(8)
+        w.str("")
+        let none = w.begin(8)
+        w.end(none)
+        w.str(APP_NAME)
+        w.str(t.tip)
+    } else if name == "ItemIsMenu" { w.variant_bool(false) }
+    else if name == "Menu" { w.sig("o"); w.str(MENU_PATH) }
+    else { return false }
+    true
+}
+
+priv fn Tray.icon(t: usage.Tray, mut w: usage.Wire) {
+    let sizes = w.begin(8)
+    w.align(8)
+    w.i32(ICON_SIZE.to_i32())
+    w.i32(ICON_SIZE.to_i32())
+    let pixels = w.begin(1)
+    w.data.append_copy(usage.rings(ICON_SIZE, t.outer, t.inner))
+    w.end(pixels)
+    w.end(sizes)
+}
+
+/// Writes one menu node: `(ia{sv}av)`. Node 0 is the menu itself.
+priv fn Tray.layout(t: usage.Tray, id: i32, mut w: usage.Wire) {
+    w.align(8)
+    w.i32(id)
+    t.entry_properties(id, mut w)
+    let children = w.begin(1)
+    if id == 0 {
+        for child in 1..=LAST_ENTRY {
+            w.sig("(ia{sv}av)")
+            t.layout(child, mut w)
+        }
+    }
+    w.end(children)
+}
+
+priv fn Tray.entry_properties(t: usage.Tray, id: i32, mut w: usage.Wire) {
+    let all = w.begin(8)
+    let label = entry_label(id)
+    if id == 0 {
+        w.str("children-display")
+        w.variant_str("submenu")
+    } else if label == "" {
+        w.str("type")
+        w.variant_str("separator")
+    } else {
+        w.str("label")
+        w.variant_str(label)
+        if t.checked(id) is .Some(on) {
+            w.align(8)
+            w.str("toggle-type")
+            w.variant_str("checkmark")
+            w.align(8)
+            w.str("toggle-state")
+            w.variant_i32(if on { 1 } else { 0 })
+        }
+    }
+    w.end(all)
+}
+
+// ---- Introspection, for tools such as gdbus and qdbus ----
+
+priv fn item_xml() -> str {
+    """
+    <node><interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+    <property name="IconName" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+    <signal name="NewIcon"/><signal name="NewToolTip"/><signal name="NewTitle"/>
+    </interface></node>
+    """
+}
+
+priv fn menu_xml() -> str {
+    """
+    <node><interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/><property name="Status" type="s" access="read"/>
+    <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+    <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+    <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/>
+    <arg type="a(ia{sv})" direction="out"/></method>
+    <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/>
+    <arg type="u" direction="in"/></method>
+    <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
+    </interface></node>
+    """
+}
+
+priv fn root_xml() -> str {
+    """
+    <node><interface name="local.usagestats.app"><method name="Show"/></interface>
+    <node name="StatusNotifierItem"/><node name="MenuBar"/></node>
+    """
+}

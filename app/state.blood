@@ -1,0 +1,225 @@
+/// The app's state and the messages from the window. `update` only changes the state. What reaches
+/// outside (D-Bus, files, other programs) is queued as an `Action` for the main loop in main.blood.
+namespace usage
+
+pub const MIN_WIDTH: i64 = 220
+pub const MIN_HEIGHT: i64 = 56
+/// The tallest the window grows on its own.
+priv const MAX_FIT: i64 = 900
+/// After setting a size, the window may still report older ones for this long.
+priv const RESIZE_GRACE: i64 = 1500000000
+/// Waits for a resize by hand to end before it writes the size.
+priv const SIZE_SAVE_DELAY: i64 = 500000000
+priv const NOTICE_TIME: i64 = 6 * SECOND
+/// How long the pointer rests before a tooltip shows.
+pub const TIP_DELAY: i64 = 500000000
+
+/// The width until the user resizes the window in that layout.
+pub fn default_width(compact: bool) -> i64 { if compact { 300 } else { 360 } }
+
+/// What a tooltip says and the box it belongs to.
+@derive(Eq)
+pub struct Tip { pub text: str, pub x: f32, pub y: f32, pub h: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum Switch { Compact, OnTop, Desktops }
+
+pub enum Msg {
+    Tick
+    Nothing
+    Hide
+    /// Leaves the settings, or hides the window.
+    Escape
+    Refresh
+    Compact { on: bool }
+    TogglePage
+    Open { url: str }
+    /// The pointer pressed the title bar: move the window.
+    Grab
+    Over { tip: usage.Tip }
+    Out
+    /// The settings form.
+    Flip { which: usage.Switch }
+    Minutes { text: str }
+    Save
+    Cancel
+    Quit
+    Resized { w: f32, h: f32 }
+}
+
+@derive(Eq)
+pub enum Action {
+    Toggle
+    Show
+    Hide
+    /// Applies keep above and the desktop setting, and with `restore` the saved position.
+    Place { restore: bool }
+    Refresh
+    /// Tells the tray and the poller, and writes the config.
+    Settings
+    Open { url: str }
+    Grab
+    Quit
+}
+
+pub struct App {
+    pub config: usage.Config
+    pub snap: usage.Snapshot = usage.Snapshot {}
+    pub screen: usage.Screen = usage.Screen {}
+    pub now: usage.Time
+    pub in_settings: bool = false
+    /// The settings form, before Save.
+    pub draft: usage.Settings
+    pub minutes: str
+    pub notice: str = ""
+    pub notice_until: usage.Time = usage.Time {}
+    pub tip: Option<usage.Tip> = .None
+    pub tip_at: usage.Time = usage.Time {}
+    pub visible: bool = false
+    /// The size the window has, or is about to get.
+    pub size: usage.Size
+    pub size_set_at: usage.Time = usage.Time {}
+    /// When to write a size the user set by hand.
+    pub save_size_at: Option<usage.Time> = .None
+    pub actions: Vec<usage.Action> = []
+    /// Goes up with every change, so the main loop knows when to look at the state again.
+    pub changes: u64 = 0
+}
+
+pub fn App.new(config: usage.Config, now: usage.Time) -> usage.App {
+    let compact = config.settings.compact
+    let size = config.window.sizes.of(compact) ?? usage.Size { w: default_width(compact), h: 300 }
+    usage.App { config: config.clone(), now, draft: config.settings, minutes: "${config.settings.refresh_minutes}", size, size_set_at: now }
+}
+
+/// Works out the texts again.
+pub fn App.refresh_screen(mut a: usage.App) needs { std.sys.Clock } {
+    a.now = usage.Time.now()
+    if a.now.ns >= a.notice_until.ns { a.notice = "" }
+    a.screen = usage.Screen.of(a.snap, a.notice, a.now)
+    a.changes += 1
+}
+
+/// Shows a short note in the title bar.
+pub fn App.note(mut a: usage.App, text: str) {
+    a.notice = text.clone()
+    a.notice_until = a.now.plus(NOTICE_TIME)
+}
+
+/// Compact mode, unless the settings are open.
+pub fn App.is_compact(a: usage.App) -> bool { a.config.settings.compact && !a.in_settings }
+
+pub fn App.update(mut a: usage.App, move m: usage.Msg) needs { std.sys.Clock } {
+    match move m {
+        .Tick | .Nothing => ()
+        .Hide => a.actions.push(.Hide)
+        .Escape => { if a.in_settings { a.in_settings = false } else { a.actions.push(.Hide) } }
+        .Refresh => a.actions.push(.Refresh)
+        .Compact { on } => a.apply(usage.Settings { compact: on, ..a.config.settings })
+        .TogglePage => {
+            a.in_settings = !a.in_settings
+            a.draft = a.config.settings
+            a.minutes = "${a.draft.refresh_minutes}"
+        }
+        .Open { url } => a.actions.push(.Open { url })
+        .Grab => a.actions.push(.Grab)
+        .Over { tip } => {
+            a.tip = .Some(tip)
+            a.tip_at = usage.Time.now()
+        }
+        .Out => a.tip = .None
+        .Flip { which } => flip(mut a.draft, which)
+        .Minutes { text } => {
+            let digits = ""
+            for i in 0..text.len() {
+                let c = text.byte(i)
+                if c >= '0' && c <= '9' && digits.len() < 2 { digits.push(text[i..i + 1]) }
+            }
+            a.minutes = digits
+        }
+        .Save => {
+            let minutes = try { std.num.parse_i64(a.minutes)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => a.config.settings.refresh_minutes
+            }
+            a.in_settings = false
+            a.apply(usage.Settings { refresh_minutes: std.num.max(minutes, usage.MIN_REFRESH), ..a.draft }.normal())
+        }
+        .Cancel => a.in_settings = false
+        .Quit => a.actions.push(.Quit)
+        .Resized { w, h } => a.resized(usage.Size { w: w.to_i64(), h: h.to_i64() })
+    }
+    a.refresh_screen()
+}
+
+pub fn flip(mut s: usage.Settings, which: usage.Switch) {
+    match which {
+        .Compact => s.compact = !s.compact
+        .OnTop => s.always_on_top = !s.always_on_top
+        .Desktops => s.all_desktops = !s.all_desktops
+    }
+}
+
+/// Flips one setting from the tray menu. An open settings form shows it too, so that saving the
+/// form doesn't undo it.
+pub fn App.flip_setting(mut a: usage.App, which: usage.Switch) {
+    let next = a.config.settings
+    flip(mut next, which)
+    match which {
+        .Compact => a.draft.compact = next.compact
+        .OnTop => a.draft.always_on_top = next.always_on_top
+        .Desktops => a.draft.all_desktops = next.all_desktops
+    }
+    a.apply(next)
+}
+
+/// Takes over new settings.
+pub fn App.apply(mut a: usage.App, next: usage.Settings) {
+    let before = a.config.settings
+    if next == before { return }
+    a.config.settings = next
+    a.actions.push(.Settings)
+    if before.always_on_top != next.always_on_top || before.all_desktops != next.all_desktops {
+        a.actions.push(.Place { restore: false })
+    }
+    if before.compact != next.compact {
+        // The size the user gave this layout. Without one the height follows the content.
+        a.set_size(a.config.window.sizes.of(next.compact) ?? usage.Size { w: default_width(next.compact), h: a.size.h })
+    }
+}
+
+// ---- Size ----
+
+pub fn App.set_size(mut a: usage.App, s: usage.Size) {
+    a.size = s
+    a.size_set_at = a.now
+}
+
+/// Follows the content's height, until the user resizes the window in this layout.
+pub fn App.fit(mut a: usage.App, height: f32) {
+    let compact = a.config.settings.compact
+    if height <= 0.0 || a.config.window.sizes.of(compact) is .Some(_) { return }
+    let h = std.num.clamp(std.f32.ceil(height).to_i64(), MIN_HEIGHT, MAX_FIT)
+    if a.size.h == h && a.size.w == default_width(compact) { return }
+    a.set_size(usage.Size { w: default_width(compact), h })
+    a.changes += 1
+}
+
+/// The window has a new size. When it isn't the one this app set, the user resized it.
+priv fn App.resized(mut a: usage.App, s: usage.Size) needs { std.sys.Clock } {
+    let now = usage.Time.now()
+    if s.w <= 0 || s.h <= 0 || now.ns - a.size_set_at.ns < RESIZE_GRACE { return }
+    if near(s.w, a.size.w) && near(s.h, a.size.h) { return }
+    a.size = s
+    a.config.window.sizes.set(a.config.settings.compact, .Some(s))
+    a.save_size_at = .Some(now.plus(SIZE_SAVE_DELAY))
+}
+
+priv fn near(a: i64, b: i64) -> bool { a - b <= 2 && b - a <= 2 }
+
+/// Forgets the size the user gave this layout.
+pub fn App.reset_size(mut a: usage.App) {
+    let compact = a.config.settings.compact
+    a.config.window.sizes.set(compact, .None)
+    a.save_size_at = .Some(a.now)
+    a.set_size(usage.Size { w: default_width(compact), h: a.size.h })
+}

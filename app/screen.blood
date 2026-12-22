@@ -1,0 +1,143 @@
+/// What the window says: every text, share and colour level, worked out from the reports. Drawing
+/// it needs no clock and no arithmetic about limits.
+namespace usage
+
+/// One limit with its bar.
+pub struct Line {
+    pub label: str
+    /// `33%`, or a dash when the service doesn't say.
+    pub percent: str = "—"
+    /// The filled share of the bar, 0 to 1.
+    pub used: f32 = 0.0
+    pub level: usage.Level = .Normal
+    /// The share of the window that has passed, for the pace tick.
+    pub passed: Option<f32> = .None
+    /// The time left, or a note.
+    pub when: str = ""
+    /// Shown in place of the bar and the time when there is no limit to show.
+    pub note: str = ""
+    /// The numbers are from an earlier read.
+    pub stale: bool = false
+    pub tip: str = ""
+}
+
+/// One service.
+pub struct Card {
+    pub name: str
+    /// Opened by a click on the name, `""` for none.
+    pub link: str
+    /// The header's right side, such as `Zen $12.40, Go`.
+    pub note: str
+    /// A limit reset is waiting to be used.
+    pub note_good: bool = false
+    pub note_tip: str = ""
+    pub message: str = ""
+    pub is_error: bool = false
+    pub lines: Vec<usage.Line> = []
+}
+
+pub struct Screen {
+    /// The text in the title bar.
+    pub status: str = ""
+    pub cards: Vec<usage.Card> = []
+    /// Compact mode: the 5-hour limit of each service.
+    pub compact: Vec<usage.Line> = []
+    /// Shown when there are no cards.
+    pub empty: str = ""
+}
+
+pub fn Screen.of(s: usage.Snapshot, notice: str, now: usage.Time) -> usage.Screen needs { std.sys.Clock } {
+    let out = usage.Screen { status: status_line(s, notice, now) }
+    if s.reports.is_empty() {
+        out.empty = if s.checked {
+            "Neither Claude Code nor OpenCode was found. Install and sign in to one of them; it shows up here by itself."
+        } else { "Reading your limits" }
+    }
+    for r in s.reports {
+        out.cards.push(card(r, now))
+        out.compact.push(compact_line(r, now))
+    }
+    out
+}
+
+priv fn status_line(s: usage.Snapshot, notice: str, now: usage.Time) -> str needs { std.sys.Clock } {
+    if s.refreshing { return "Refreshing" }
+    if notice != "" { return notice.clone() }
+    let last = usage.Time {}
+    for r in s.reports { last = last.later(r.updated_at) }
+    if last.is_never() { return "" }
+    let next = if s.next_refresh.ns > now.ns { ", next ${usage.clock(s.next_refresh)}" } else { "" }
+    "Updated ${usage.clock(last)}$next"
+}
+
+priv fn card(r: usage.Report, now: usage.Time) -> usage.Card needs { std.sys.Clock } {
+    let stale = r.stale()
+    let parts: Vec<str> = []
+    for b in r.balances.items { parts.push("${b.label} ${usage.money(b.amount, b.currency, true)}") }
+    let left: i64 = 0
+    if r.resets is .Some(c) && c.eligible {
+        let (n, first) = c.available(now)
+        left = n
+        parts.push(resets_text(c, n, first, now))
+    } else if r.plan != "" { parts.push(r.plan.clone()) }
+    if stale && !r.updated_at.is_never() { parts.push("as of ${usage.clock(r.updated_at)}") }
+
+    let tips: Vec<str> = []
+    if r.plan != "" { tips.push("Plan: ${r.plan}") }
+    if r.resets is .Some(c) { for g in c.grants.items { tips.push("${g.label}: ${g.left} of ${g.total} left") } }
+
+    usage.Card {
+        name: r.name.clone()
+        link: r.link.clone()
+        note: std.text.join(parts, ", ")
+        note_good: left > 0
+        note_tip: std.text.join(tips, "\n")
+        message: r.message.clone()
+        is_error: r.status is .Error
+        lines: [line(l, l.label, stale, now) for l in r.limits.items]
+    }
+}
+
+/// `no resets`, or `1 reset, use by 2030-03-01`.
+priv fn resets_text(c: usage.Resets, left: i64, first: Option<usage.Time>, now: usage.Time) -> str needs { std.sys.Clock } {
+    let text = if left == 0 { "no resets" } else if left == 1 { "1 reset" } else { "$left resets" }
+    if c.cooldown_until is .Some(at) && at.ns > now.ns { return "$text, next after ${usage.clock(at)}" }
+    if left > 0 && first is .Some(at) { return "$text, use by ${usage.day(at)}" }
+    text
+}
+
+priv fn compact_line(r: usage.Report, now: usage.Time) -> usage.Line needs { std.sys.Clock } {
+    if r.five_hour() is .Some(at) { return line(r.limits.items[at], r.short_name, !(r.status is .Ok), now) }
+    let note = if r.status is .Unconfigured { "not signed in" }
+        else if !(r.status is .Ok) { "no data, next try ${usage.clock(r.next_at)}" }
+        else if r.message != "" { r.message.clone() }
+        else { "no 5-hour limit" }
+    usage.Line { label: r.short_name.clone(), note, tip: r.message.clone() }
+}
+
+priv fn line(l: usage.Limit, label: str, stale: bool, now: usage.Time) -> usage.Line needs { std.sys.Clock } {
+    let out = usage.Line { label: label.clone(), level: l.level, stale, when: l.note.clone() }
+    if l.percent is .Some(p) {
+        out.percent = "${usage.whole(p)}%"
+        out.used = std.f64.min(std.f64.max(p / 100.0, 0.0), 1.0).to_f32()
+    }
+    let .Some(at) = l.next_reset(now) else { return out }
+    let left = at.ns - now.ns
+    if left <= 0 {
+        out.when = usage.clock(at)
+        out.tip = "Reset at ${usage.day(at)} ${usage.clock(at)}. The next window starts with your next request."
+        return out
+    }
+    out.when = usage.span(left / SECOND)
+    let reset = "Resets ${usage.day(at)} ${usage.clock(at)}."
+    if l.window_seconds <= 0 {
+        out.tip = reset
+        return out
+    }
+    let share = std.f64.max(1.0 - left.to_f64() / (l.window_seconds * SECOND).to_f64(), 0.0)
+    out.passed = .Some(share.to_f32())
+    let ahead = if l.percent is .Some(p) { p / 100.0 > share + 0.02 } else { false }
+    let pace = if ahead { "You're using it faster than it refills." } else { "You're within pace." }
+    out.tip = "${usage.whole(share * 100.0 + 0.5)}% of this window has passed. $pace\n$reset"
+    out
+}

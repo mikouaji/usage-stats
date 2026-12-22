@@ -1,0 +1,172 @@
+/// OpenCode Go limits and the Zen balance, read with the token of the CLI's OpenCode Console
+/// sign-in from opencode.db. The app never refreshes the token: a refresh rotates it and would sign
+/// the CLI out. opencode renews it whenever it runs.
+///
+/// See docs/research/opencode-usage.md.
+namespace usage
+
+priv const OPENCODE_URL: str = "https://opencode.ai"
+
+@derive(std.Json)
+priv struct OpenCodeOrg { @std.Json(rename: "orgID") priv org_id: str = "" }
+
+@derive(std.Json)
+priv struct OpenCodeLogin { priv access: str = "", priv expires: i64 = 0, priv metadata: OpenCodeOrg = OpenCodeOrg {} }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GoWindow { priv percent: f64 = 0.0, priv resets_at: Option<usage.Time> }
+
+@derive(std.Json)
+priv struct GoWindows { priv rolling: Option<GoWindow>, priv weekly: Option<GoWindow>, priv monthly: Option<GoWindow> }
+
+@derive(std.Json)
+priv struct GoUsage { priv usage: GoWindows }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct Billing { priv available_micro_cents: Option<str>, priv balance_micro_cents: Option<str> }
+
+/// Where OpenCode keeps its database.
+pub fn opencode_db() -> str needs { std.sys.Env } { "${usage.xdg_dir("XDG_DATA_HOME", ".local/share")}/opencode/opencode.db" }
+
+/// The report so far, and the two requests that complete it: the limits and the balance. No
+/// requests means the report is final.
+pub fn start_opencode(db: str) -> (usage.Report, Vec<usage.Request>)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let now = usage.Time.now()
+    let r = usage.Report.new("opencode", "OpenCode", "OpenCode", now)
+    if !(std.sys.Fs.exists(db) ?? false) { return ((move r).with(.NotInstalled, ""), []) }
+    let login = match read_opencode_login(db) {
+        .Ok(.Some(l)) => l.clone()
+        .Ok(.None) => {
+            return ((move r).with(.Unconfigured, "Sign in to the OpenCode Console in the CLI: opencode auth login, then pick OpenCode."), [])
+        }
+        .Err(NoLogin.NoSqlite) => {
+            return ((move r).with(.Unconfigured, "Install sqlite3 so the app can read the OpenCode sign-in."), [])
+        }
+        .Err(NoLogin.Failed { why }) => { return ((move r).with(.Error, "Can't read the OpenCode sign-in: $why"), []) }
+    }
+    if login.metadata.org_id != "" { r.link = "$OPENCODE_URL/console/${login.metadata.org_id}/go" }
+    if login.expires > 0 && now.ns / 1000000 > login.expires {
+        return ((move r).with(.Error, "Your OpenCode sign-in expired. Run opencode once to renew it, or sign in again with opencode auth login."), [])
+    }
+    (move r, [
+        opencode_request("/zen/go/v1/usage", login.access)
+        // An internal endpoint, the one the Console's billing card uses.
+        opencode_request("/console/api/billing/status", login.access)
+    ])
+}
+
+priv fn opencode_request(path: str, token: str) -> usage.Request {
+    usage.Request {
+        url: "$OPENCODE_URL$path"
+        host: "opencode.ai"
+        seconds: 20
+        headers: [("Authorization", "Bearer $token"), ("Accept", "application/json"), ("User-Agent", "usage-stats/0.1")]
+    }
+}
+
+/// Fills in the report from the two answers. `before` is the last balance, kept when the new one
+/// can't be read.
+pub fn apply_opencode(
+    move r: usage.Report,
+    limits: Result<usage.Response, str>,
+    billing: Result<usage.Response, str>,
+    before: Vec<usage.Balance>,
+    now: usage.Time,
+) -> usage.Report {
+    let problem = ""
+    match limits {
+        .Err(e) => problem = e.clone()
+        .Ok(resp) if resp.status == 403 => r.message = "This workspace has no OpenCode Go plan."
+        .Ok(resp) if resp.status == 401 => problem = "OpenCode rejected the sign-in token. Run opencode once to renew it."
+        .Ok(resp) if resp.status >= 300 => problem = "OpenCode Go usage request failed with HTTP ${resp.status}."
+        .Ok(resp) => {
+            let read = try std.json.decode<GoUsage>(resp.body)
+            if read is .Ok(u) {
+                r.plan = "Go"
+                r.limits = usage.List<usage.Limit> { items: go_limits(u.usage, now) }
+            } else {
+                problem = "OpenCode returned usage data this app can't read. The endpoint may have changed."
+            }
+        }
+    }
+    if problem != "" {
+        r.status = .Error
+        r.message = problem
+    }
+    match read_balance(billing) {
+        .Ok(b) => r.balances.items.push(b.clone())
+        .Err(why) => {
+            r.balances.items = before.clone()
+            if r.status is .Ok && before.is_empty() {
+                r.message = "${r.message} The Zen balance could not be read: $why".trim()
+            }
+        }
+    }
+    move r
+}
+
+priv fn read_balance(answer: Result<usage.Response, str>) -> Result<usage.Balance, str> {
+    match answer {
+        .Err(e) => .Err(e.clone())
+        .Ok(resp) if resp.status >= 300 => .Err("HTTP ${resp.status}")
+        .Ok(resp) => {
+            let b = try { std.json.decode<Billing>(resp.body)? } catch { std.json.Bad { .. } => { return .Err("unreadable response") } }
+            let text = if b.available_micro_cents is .Some(v) { v.clone() }
+                else if b.balance_micro_cents is .Some(v) { v.clone() }
+                else { return .Err("no balance in the response") }
+            let micro = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => { return .Err("unreadable balance") } }
+            .Ok(usage.Balance { label: "Zen", amount: micro / 100000000.0, currency: "USD" })
+        }
+    }
+}
+
+priv fn go_limits(u: GoWindows, now: usage.Time) -> Vec<usage.Limit> {
+    let out: Vec<usage.Limit> = []
+    if u.rolling is .Some(w) {
+        let l = usage.Limit { id: "rolling", label: "5-hour", window: .FiveHour, percent: .Some(w.percent), resets_at: usage.known_time(w.resets_at), window_seconds: 5 * 3600 }
+        // Before its first use the window hasn't started, and the server says "now + 5h" on every
+        // read. That isn't a real reset time.
+        if w.percent == 0.0 && l.resets_at is .Some(at) {
+            let off = at.ns - now.plus(5 * HOUR).ns
+            if off < 2 * MINUTE && off > -2 * MINUTE {
+                l.resets_at = .None
+                l.note = "not started"
+            }
+        }
+        out.push(move l)
+    }
+    if u.weekly is .Some(w) {
+        out.push(usage.Limit { id: "weekly", label: "Weekly", window: .Weekly, percent: .Some(w.percent), resets_at: usage.known_time(w.resets_at), window_seconds: 7 * 24 * 3600 })
+    }
+    if u.monthly is .Some(w) {
+        // The month runs from the previous billing date.
+        let seconds = if usage.known_time(w.resets_at) is .Some(at) { (at.ns - at.plus_months(-1).ns) / SECOND } else { 0 }
+        out.push(usage.Limit { id: "monthly", label: "Monthly", window: .Monthly, percent: .Some(w.percent), resets_at: usage.known_time(w.resets_at), window_seconds: seconds })
+    }
+    out
+}
+
+priv enum NoLogin { NoSqlite, Failed { why: str } }
+
+/// Runs one indexed, read-only query with the sqlite3 command.
+priv fn read_opencode_login(db: str) -> Result<Option<OpenCodeLogin>, NoLogin> needs { std.sys.Process } {
+    let cmd = std.sys.command("sqlite3")
+    cmd.args = [
+        "-readonly", "-noheader", "-list", "file:$db?mode=ro"
+        "SELECT value FROM credential WHERE integration_id = 'opencode' AND active = 1 LIMIT 1;"
+    ]
+    cmd.timeout_ns = 5000000000
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => { return .Err(.NoSqlite) }
+        std.sys.IoError { kind, .. } => { return .Err(.Failed { why: "reading opencode.db: $kind" }) }
+        std.sys.Nonzero { output } => { return .Err(.Failed { why: "reading opencode.db: ${output.stderr.trim()}" }) }
+    }
+    let text = out.stdout.trim()
+    if text == "" { return .Ok(.None) }
+    let login = try { std.json.decode<OpenCodeLogin>(text)? } catch {
+        std.json.Bad { .. } => { return .Err(.Failed { why: "unreadable credential" }) }
+    }
+    if login.access == "" { return .Ok(.None) }
+    .Ok(.Some(move login))
+}

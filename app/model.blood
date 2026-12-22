@@ -1,0 +1,173 @@
+/// What the app knows about each service, in the shape of the cache file. The Go version of this
+/// app reads and writes the same file.
+namespace usage
+
+/// How the last read of a service went.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Status {
+    Ok
+    /// The last read failed. `limits` may hold older numbers.
+    Error
+    /// Installed, but it needs a sign-in before it can read anything.
+    Unconfigured
+    /// The service's CLI isn't on this machine, so the app doesn't show it.
+    NotInstalled
+}
+
+/// The kind of window a limit covers. Compact mode and the tray show the 5-hour one.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Window { FiveHour, Weekly, Monthly }
+
+/// How close a limit is to being used up.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Level { Normal, Warning, Critical }
+
+/// A list that JSON may hold as `null`, which is how Go writes an empty one.
+@derive(Eq)
+pub struct List<T> { pub items: Vec<T> = [] }
+
+impl<T: std.Json> std.Json for usage.List<T> {
+    fn to_json(l: Self, mut out: [u8], mut at: u64) { std.Json.to_json(l.items, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> usage.List<T> fails { std.json.Bad } {
+        std.Json.from_json_at<usage.List<T>>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> usage.List<T> fails { std.json.Bad } {
+        let items = std.Json.from_json_at<Option<Vec<T>>>(bytes, mut at, depth)?
+        usage.List<T> { items: (move items) ?? [] }
+    }
+    fn absent() -> usage.List<T> fails { std.json.Bad } { usage.List<T> {} }
+}
+
+/// One usage window, such as the 5-hour session or the weekly limit.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Limit {
+    pub id: str
+    pub label: str
+    pub window: usage.Window
+    /// 0 to 100, or none when the service doesn't say.
+    pub percent: Option<f64> = .None
+    pub level: usage.Level = .Normal
+    /// When the window refills.
+    pub resets_at: Option<usage.Time> = .None
+    /// The window's length, 0 when unknown. The pace tick needs it.
+    pub window_seconds: i64 = 0
+    /// Shown instead of the reset time, for example when the window hasn't started.
+    @std.Json(omit_empty) pub note: str = ""
+}
+
+/// When the window refills next. A weekly or monthly reset that has passed since the read rolls on
+/// to the next one. A 5-hour window starts again with the next request, so its time stays.
+pub fn Limit.next_reset(l: usage.Limit, now: usage.Time) -> Option<usage.Time> {
+    let .Some(t) = l.resets_at else { return .None }
+    if t.ns > now.ns || l.window is .FiveHour || l.window_seconds <= 0 { return .Some(t) }
+    let first = t
+    for i in 1..=400 {
+        if t.ns > now.ns { break }
+        t = if l.window is .Monthly { first.plus_months(i.to_i64()) } else { t.plus(l.window_seconds * SECOND) }
+    }
+    .Some(t)
+}
+
+/// One batch of manual limit resets that the account was given.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Grant {
+    pub id: str
+    pub label: str
+    pub left: i64 = 0
+    pub total: i64 = 0
+    pub ends_at: Option<usage.Time> = .None
+    pub usable_now: bool = false
+    pub paused: bool = false
+    pub clears: usage.List<str> = usage.List<str> {}
+}
+
+/// Manual limit resets, "Limit resets" in the Claude usage screen.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Resets {
+    pub eligible: bool = false
+    @std.Json(omit_empty) pub reason: str = ""
+    pub grants: usage.List<usage.Grant> = usage.List<usage.Grant> {}
+    /// Set after a reset was used, while the next one must wait.
+    pub cooldown_until: Option<usage.Time> = .None
+}
+
+/// The resets that can be used now, and when the first of them expires.
+pub fn Resets.available(r: usage.Resets, now: usage.Time) -> (i64, Option<usage.Time>) {
+    let left: i64 = 0
+    let first: Option<usage.Time> = .None
+    if !r.eligible { return (0, .None) }
+    for g in r.grants.items {
+        if g.paused || g.left <= 0 { continue }
+        if g.ends_at is .Some(end) {
+            if end.ns <= now.ns { continue }
+            let sooner = if first is .Some(f) { end.ns < f.ns } else { true }
+            if sooner { first = .Some(end) }
+        }
+        left += g.left
+    }
+    (left, first)
+}
+
+/// A prepaid credit balance, such as OpenCode Zen.
+@derive(Eq, std.Json)
+pub struct Balance { pub label: str, pub amount: f64, pub currency: str }
+
+/// The percentages from which a limit turns orange and red.
+@derive(Copy, Eq, std.Json)
+pub struct Meter { pub warning: f64 = 75.0, pub critical: f64 = 90.0 }
+
+pub fn Meter.level(m: usage.Meter, percent: f64) -> usage.Level {
+    if percent >= m.critical { .Critical } else if percent >= m.warning { .Warning } else { .Normal }
+}
+
+/// One service's current state.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Report {
+    pub id: str
+    pub name: str
+    /// Used where space is tight: compact mode and the tray.
+    pub short_name: str
+    pub plan: str = ""
+    pub status: usage.Status
+    @std.Json(omit_empty) pub message: str = ""
+    pub limits: usage.List<usage.Limit> = usage.List<usage.Limit> {}
+    pub resets: Option<usage.Resets> = .None
+    pub balances: usage.List<usage.Balance> = usage.List<usage.Balance> {}
+    @std.Json(omit_empty) pub link: str = ""
+    pub meter: usage.Meter = usage.Meter {}
+    pub updated_at: usage.Time = usage.Time {}
+    /// When the app reads this service next.
+    pub next_at: usage.Time = usage.Time {}
+}
+
+pub fn Report.new(id: str, name: str, short_name: str, now: usage.Time) -> usage.Report {
+    usage.Report { id: id.clone(), name: name.clone(), short_name: short_name.clone(), status: .Ok, updated_at: now }
+}
+
+/// The report with a status and what the user should know about it.
+pub fn Report.with(move r: usage.Report, status: usage.Status, message: str) -> usage.Report {
+    r.status = status
+    r.message = message.clone()
+    move r
+}
+
+pub fn Report.five_hour(r: usage.Report) -> Option<u64> { r.limits.items.find_index { l => l.window is .FiveHour } }
+
+/// The numbers are from an earlier read, because the last one failed.
+pub fn Report.stale(r: usage.Report) -> bool { !(r.status is .Ok) && !r.limits.items.is_empty() }
+
+pub fn Report.set_levels(mut r: usage.Report) {
+    for l in mut r.limits.items {
+        l.level = if l.percent is .Some(p) { r.meter.level(p) } else { .Normal }
+    }
+}
+
+/// Everything the window and the tray show.
+pub struct Snapshot {
+    /// The installed services.
+    pub reports: Vec<usage.Report> = []
+    pub refreshing: bool = false
+    pub next_refresh: usage.Time = usage.Time {}
+    /// Every service was looked at once, so no reports means none is installed.
+    pub checked: bool = false
+}

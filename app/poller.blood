@@ -1,0 +1,246 @@
+/// When each service is read, and the cache file. The app and every `usage-stats status` run share
+/// the cache, so a service is read once however many of them ask.
+namespace usage
+
+/// The least time between two reads of one service when the user asks for one.
+pub const MANUAL_GAP: i64 = MINUTE
+
+/// How long to wait for another process that is reading the services.
+priv const LOCK_WAIT: i64 = 45 * SECOND
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Schedule { pub last_attempt: usage.Time = usage.Time {}, pub next: usage.Time = usage.Time {} }
+
+@derive(std.Json)
+pub struct CacheEntry {
+    @std.Json(omit_empty) pub report: Option<usage.Report> = .None
+    pub schedule: usage.Schedule = usage.Schedule {}
+    /// Claude's back-off after a rate limit.
+    @std.Json(omit_empty) pub state: Option<usage.Backoff> = .None
+}
+
+@derive(std.Json)
+pub struct CacheFile { pub version: i64 = 0, pub providers: Map<str, usage.CacheEntry> = Map.new() }
+
+/// One service: its last report and its next read.
+pub struct Slot {
+    pub id: str
+    pub report: Option<usage.Report> = .None
+    pub at: usage.Schedule = usage.Schedule {}
+    pub backoff: usage.Backoff = usage.Backoff {}
+}
+
+/// The next read after the last one: an interval later, or when the back-off ends.
+priv fn next_read(s: usage.Slot, interval: i64) -> usage.Time {
+    s.at.last_attempt.plus(interval).later(s.backoff.backoff_until)
+}
+
+pub struct Poller {
+    pub slots: Vec<usage.Slot>
+    pub source: usage.Source
+    pub interval: i64
+    /// Empty keeps nothing on disk.
+    pub cache: str
+}
+
+pub fn Poller.new(source: usage.Source, interval: i64, cache: str, now: usage.Time) -> usage.Poller {
+    let at = usage.Schedule { next: now }
+    usage.Poller { slots: [usage.Slot { id: "claude", at }, usage.Slot { id: "opencode", at }], source, interval, cache: cache.clone() }
+}
+
+/// `~/.cache/usage-stats/state.json`, or nothing for sample data.
+pub fn cache_path(source: usage.Source) -> str needs { std.sys.Env } {
+    let dir = usage.xdg_dir("XDG_CACHE_HOME", ".cache")
+    if dir == "" || !(source is .Real) { "" } else { "$dir/usage-stats/state.json" }
+}
+
+/// Takes over every read in the cache that is newer than this one's own, with its schedule and
+/// back-off.
+pub fn Poller.merge(mut p: usage.Poller, file: usage.CacheFile, now: usage.Time) {
+    if file.version != 1 { return }
+    for s in mut p.slots {
+        let .Some(e) = file.providers.get_view_str(s.id) else { continue }
+        if e.schedule.last_attempt.ns <= s.at.last_attempt.ns { continue }
+        if e.state is .Some(b) { s.backoff = b }
+        s.at.last_attempt = e.schedule.last_attempt
+        // Never later than the interval allows (it may be shorter now), never before the back-off
+        // ends.
+        s.at.next = next_read(s, p.interval).later(now)
+        if e.report is .Some(r) {
+            let mine = r.clone()
+            mine.set_levels()
+            mine.next_at = s.at.next
+            s.report = .Some(move mine)
+        }
+    }
+}
+
+pub fn Poller.merge_cache(mut p: usage.Poller) needs { std.sys.Clock, std.sys.Fs } {
+    p.merge(read_cache(p.cache), usage.Time.now())
+}
+
+/// The cache file, or an empty one (version 0) when it can't be read.
+pub fn read_cache(path: str) -> usage.CacheFile needs { std.sys.Fs } {
+    if path == "" { return usage.CacheFile {} }
+    try { std.json.decode<usage.CacheFile>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => usage.CacheFile {}
+    }
+}
+
+/// Puts a finished read in its slot. A failed read keeps the last good numbers, marked by its
+/// status and message (see `Report.stale`).
+pub fn Poller.store(mut p: usage.Poller, move r: usage.Report, now: usage.Time) {
+    for s in mut p.slots {
+        if s.id != r.id { continue }
+        if s.report is .Some(before) && !(r.status is .Ok) && !(r.status is .NotInstalled) && r.limits.items.is_empty() {
+            r.limits = before.limits.clone()
+            r.resets = before.resets.clone()
+            r.balances = before.balances.clone()
+            if r.plan == "" { r.plan = before.plan.clone() }
+            r.updated_at = before.updated_at
+        }
+        r.set_levels()
+        s.at.last_attempt = now
+        s.at.next = next_read(s, p.interval)
+        r.next_at = s.at.next
+        s.report = .Some(r.clone())
+    }
+}
+
+/// Reads the services at these positions, all at the same time.
+pub fn Poller.fetch(mut p: usage.Poller, due: Vec<u64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let started: Vec<usage.Report> = []
+    let requests: Vec<usage.Request> = []
+    let first: Vec<u64> = []
+    for i in due {
+        let now = usage.Time.now()
+        let claude = p.slots[i].id == "claude"
+        let (report, wanted): (usage.Report, Vec<usage.Request>) = if !(p.source is .Real) {
+            (if claude { usage.fake_claude(p.source, now) } else { usage.fake_opencode(p.source, now) }, [])
+        } else if claude {
+            usage.start_claude(std.sys.Env.var_non_empty("HOME") ?? "", p.slots[i].backoff)
+        } else {
+            usage.start_opencode(usage.opencode_db())
+        }
+        first.push(requests.len())
+        started.push(move report)
+        requests.append_move(move wanted)
+    }
+    first.push(requests.len())
+    let answers = usage.fetch_all(requests)
+    let now = usage.Time.now()
+    for n in 0..due.len() {
+        let r = started[n].clone()
+        let a = first[n]
+        if first[n + 1] == a {
+            p.store(move r, now)
+        } else if r.id == "claude" {
+            p.store(usage.apply_claude(move r, answers[a], mut p.slots[due[n]].backoff, now), now)
+        } else {
+            let before = if p.slots[due[n]].report is .Some(b) { b.balances.items.clone() } else { [] }
+            p.store(usage.apply_opencode(move r, answers[a], answers[a + 1], before, now), now)
+        }
+    }
+}
+
+/// The services whose numbers are older than `max_age` and that may be read now.
+pub fn Poller.older_than(p: usage.Poller, max_age: i64, now: usage.Time) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.slots.len() {
+        let s = p.slots[i]
+        let old = now.ns - s.at.last_attempt.ns >= max_age
+        if (s.report is .None || old) && now.ns >= s.backoff.backoff_until.ns { out.push(i) }
+    }
+    out
+}
+
+/// One read for the command line. Under the cache lock it takes over newer reads by the app, then
+/// reads what is older than `max_age`, unless `cached_only`. Without the lock it only reports the
+/// cache.
+pub fn Poller.collect(mut p: usage.Poller, max_age: i64, cached_only: bool)
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if cached_only {
+        p.merge_cache()
+        return
+    }
+    let lock = "${p.cache}.lock"
+    let dir_ok = p.cache != "" && (try usage.make_private_dir(parent_of(p.cache))) is .Ok(_)
+    if !dir_ok {
+        read_due(mut p, max_age)
+        return
+    }
+    let give_up = usage.Time.now().plus(LOCK_WAIT)
+    loop {
+        let held = try std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking) { => read_due(mut p, max_age) }
+        let .Err(e) = held else { return }
+        if !(e.kind is .WouldBlock) {
+            // The lock file can't be opened, so carry on without it.
+            read_due(mut p, max_age)
+            return
+        }
+        if usage.Time.now().ns > give_up.ns {
+            p.merge_cache()
+            return
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+priv fn parent_of(path: str) -> str { try { std.path.parent(path)? } catch { NotFound { .. } => "" } }
+
+priv fn read_due(mut p: usage.Poller, max_age: i64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    p.merge_cache()
+    let due = p.older_than(max_age, usage.Time.now())
+    if due.is_empty() { return }
+    p.fetch(due)
+    p.save()
+}
+
+pub fn Poller.save(p: usage.Poller) needs { std.sys.Fs } {
+    if p.cache == "" { return }
+    let disk = read_cache(p.cache)
+    let out = usage.CacheFile { version: 1 }
+    for s in p.slots {
+        if disk.version == 1 && disk.providers.get_view_str(s.id) is .Some(theirs)
+            && theirs.schedule.last_attempt.ns > s.at.last_attempt.ns {
+            // Another process read this service more recently.
+            out.providers.insert(s.id.clone(), theirs.to_owned())
+            continue
+        }
+        out.providers.insert(s.id.clone(), usage.CacheEntry {
+            report: s.report.clone()
+            schedule: s.at
+            state: if s.id == "claude" { .Some(s.backoff) } else { .None }
+        })
+    }
+    // The next run reads the services again when this fails.
+    let _ = try std.sys.Fs.write_atomic(p.cache, std.bytes.of_str(std.json.encode(out)))
+}
+
+/// Applies a changed interval to the next reads.
+pub fn Poller.set_interval(mut p: usage.Poller, interval: i64) {
+    p.interval = interval
+    for s in mut p.slots {
+        s.at.next = next_read(s, interval)
+        if s.report is .Some(r) {
+            let mine = r.clone()
+            mine.next_at = s.at.next
+            s.report = .Some(move mine)
+        }
+    }
+}
+
+pub fn Poller.next(p: usage.Poller) -> usage.Time {
+    let next = p.slots[0].at.next
+    for s in p.slots { if s.at.next.ns < next.ns { next = s.at.next } }
+    next
+}
+
+pub fn Poller.snapshot(p: usage.Poller) -> usage.Snapshot {
+    let out = usage.Snapshot { checked: true, next_refresh: p.next() }
+    for s in p.slots {
+        if s.at.last_attempt.is_never() { out.checked = false }
+        if s.report is .Some(r) && !(r.status is .NotInstalled) { out.reports.push(r.clone()) }
+    }
+    out
+}

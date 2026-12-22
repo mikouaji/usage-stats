@@ -1,0 +1,100 @@
+/// GET requests, made by the curl command. Blood's own TLS isn't audited yet, and these requests
+/// carry the user's login tokens.
+namespace usage
+
+pub struct Request {
+    pub url: str
+    /// Names the service in error messages.
+    pub host: str
+    pub seconds: u64
+    pub headers: Vec<(str, str)>
+}
+
+pub struct Response {
+    pub status: u64
+    /// The Retry-After header in seconds, 0 when there is none.
+    pub retry_after: i64 = 0
+    pub body: str
+}
+
+/// curl's config file for the request. curl reads it from stdin, so the token never shows up in
+/// the list of running processes.
+pub fn Request.curl_config(r: usage.Request) -> str {
+    let out = "silent\nshow-error\nmax-time = ${r.seconds}\nmax-filesize = 1048576\nproto = \"=https,http\"\n"
+    out.push("write-out = \"\\n%{http_code} %header{retry-after}\"\n")
+    out.push("url = ${curl_quoted(r.url)}\n")
+    for h in r.headers { out.push("header = ${curl_quoted("${h.0}: ${h.1}")}\n") }
+    out
+}
+
+priv fn curl_quoted(s: str) -> str {
+    let text = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+    "\"$text\""
+}
+
+/// Splits curl's output into the body and the status line that `write-out` added.
+pub fn parse_curl(out: str) -> Option<usage.Response> {
+    let at = out.len()
+    while at > 0 && out.byte(at - 1) != '\n' { at -= 1 }
+    if at == 0 { return .None }
+    let last = out[at..out.len()].clone()
+    let words = last.split(" ")
+    let status = try { std.num.parse_u64(words[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if status == 0 { return .None }
+    let retry = if words.len() > 1 {
+        try { std.num.parse_i64(words[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    } else { 0 }
+    .Some(usage.Response { status, retry_after: retry, body: out[0..at - 1].clone() })
+}
+
+/// Makes the requests at the same time. Answers them in order, or says what went wrong in a sentence
+/// for the user.
+pub fn fetch_all(requests: Vec<usage.Request>) -> Vec<Result<usage.Response, str>> needs { std.sys.Process } {
+    let children: Vec<Result<std.sys.PipeChild, str>> = Vec.new_linear<Result<std.sys.PipeChild, str>>()
+    for r in requests { children.push_linear(start_curl(r)) }
+    let answers: Vec<Result<usage.Response, str>> = []
+    let i: u64 = 0
+    children.drain_with() { move child =>
+        answers.push(match move child {
+            .Ok(c) => finish_curl(move c, requests[i].host)
+            .Err(problem) => .Err(problem)
+        })
+        i += 1
+    }
+    answers
+}
+
+priv fn start_curl(r: usage.Request) -> Result<std.sys.PipeChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    // -q first: the user's own ~/.curlrc doesn't apply.
+    cmd.args = ["-q", "--config", "-"]
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let sent = try child.write_all(std.bytes.of_str(r.curl_config()))
+        child.close_stdin()
+        if sent is .Err(_) {
+            child.abort()
+            return .Err("Can't reach ${r.host}: curl stopped early")
+        }
+        .Ok(move child)
+    } catch { std.sys.IoError { .. } => .Err("Install curl so the app can reach ${r.host}.") }
+}
+
+priv fn finish_curl(move child: std.sys.PipeChild, host: str) -> Result<usage.Response, str> needs { std.sys.Process } {
+    let out = try { child.close()? } catch { std.sys.IoError { kind, .. } => { return .Err("Can't reach $host: $kind") } }
+    if out.status is .Code(0) {
+        return match parse_curl(out.stdout) {
+            .Some(r) => .Ok(r.clone())
+            .None => .Err("Reading the $host response failed")
+        }
+    }
+    if out.status is .Code(28) { return .Err("Can't reach $host: timed out") }
+    .Err("Can't reach $host: ${curl_problem(out.stderr)}")
+}
+
+/// curl's error without its `curl: (6) ` prefix.
+pub fn curl_problem(stderr: str) -> str {
+    let line = stderr.trim()
+    let at = line.find(") ") ?? 0
+    if line.starts_with("curl: (") && at > 0 { line[at + 2..line.len()].clone() } else if line == "" { "curl failed" } else { move line }
+}
