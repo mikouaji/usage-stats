@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Screenshots for the README, with sample data: the full view, compact mode
 # and a rate-limited Claude. Each is cropped to the window and saved as
-# $OUT_DIR/readme-*.png. Run through `wails3 task screenshots`.
+# $OUT_DIR/readme-*.png. Run through `make screenshots`.
 set -u
 APP="$1"
 source "$(dirname "$0")/lib.sh"

@@ -21,7 +21,7 @@ set -euo pipefail
 scenario="${1:?scenario: desktops, tray or menu}"
 here="$(cd "$(dirname "$0")" && pwd)"
 app="$(cd "$here/../.." && pwd)/bin/usage-stats"
-[ -x "$app" ] || { echo "build first: wails3 task build" >&2; exit 1; }
+[ -x "$app" ] || { echo "build first: make" >&2; exit 1; }
 
 work="$(mktemp -d -t usage-stats-nested.XXXXXX)"
 mkdir -p "$work/cfg" "$work/out"

@@ -1,7 +1,7 @@
 # Usage Stats
 
 A small floating window for Fedora KDE that shows how much of your AI coding limits you have used and when they
-refill:
+refill. It is written in [Blood](https://github.com/anomalyco/blood), window included.
 
 - **Claude Code**: the 5-hour session, the weekly limits (all models and per model), and limit resets you can use.
 - **OpenCode**: the Go 5-hour, weekly and monthly limits, and the Zen balance.
@@ -37,8 +37,9 @@ service with its 5-hour usage and reset time.
 
 - **KDE Plasma 6 on Wayland.** Always-on-top, desktop pinning and the saved position go through KWin. On another
   desktop environment the window still works, without those.
-- **GTK 4 and WebKitGTK 6 at runtime** (Fedora 40+, Debian 13, Ubuntu 24.04+, Arch).
-- **`sqlite3`** on the `PATH`, to read the OpenCode sign-in.
+- **An x86-64 machine with working OpenGL drivers.** The other libraries it needs (Wayland, FreeType, HarfBuzz,
+  Fontconfig) are part of every Plasma desktop.
+- **`curl`** on the `PATH`, for the requests, and **`sqlite3`**, to read the OpenCode sign-in.
 - **The CLIs, signed in:** Claude Code with a Claude subscription, and/or OpenCode with an OpenCode Console sign-in
   (`opencode auth login`, then pick OpenCode). You only need the one(s) you use: a
   service whose CLI isn't installed is hidden everywhere (window, compact mode, tray, `status`), and shows up by
@@ -46,7 +47,7 @@ service with its 5-hour usage and reset time.
 
 ## Install a release
 
-Download `usage-stats-<version>-linux-amd64.tar.gz` (or `-arm64`) from the releases page, then:
+Download `usage-stats-<version>-linux-amd64.tar.gz` from the releases page, then:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -54,34 +55,28 @@ tar -xzf usage-stats-*-linux-amd64.tar.gz -C ~/.local/bin usage-stats
 ~/.local/bin/usage-stats
 ```
 
-Or build from source and run `wails3 task install`, which also adds a launcher entry and the icon.
+Or build from source and run `make install`, which also adds a launcher entry and the icon.
 
 ## Build from source
 
-Needs Go 1.26+, pnpm, [`wails3`](https://v3.wails.io) (v3 nightly), the GTK 4 and WebKitGTK 6 development packages,
-and a C compiler.
+Needs Blood 0.0.19 and the headers of a few desktop libraries. The first build downloads
+[wgpu-native](https://github.com/gfx-rs/wgpu-native) (52 MB), which is linked into the binary.
 
 ```sh
 # Fedora
-sudo dnf install gtk4-devel webkitgtk6.0-devel sqlite gcc
-# Debian / Ubuntu
-sudo apt install libgtk-4-dev libwebkitgtk-6.0-dev sqlite3 build-essential
-
-go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0-nightly.20261205
+sudo dnf install make gcc unzip wayland-devel libxkbcommon-devel libxcb-devel freetype-devel harfbuzz-devel fontconfig-devel
 ```
 
 ```sh
-wails3 task build     # bin/usage-stats
-wails3 task install   # ~/.local/bin/usage-stats, a launcher entry and the icon
-wails3 task run       # build and start
-wails3 task test      # Go tests and the frontend type check
-wails3 task icon      # redraw build/appicon.png
-wails3 task screenshots   # retake docs/screenshots/*.png with sample data (headless KWin)
-wails3 task release VERSION=0.1.0   # dist/usage-stats-0.1.0-linux-{amd64,arm64}.tar.gz and SHA256SUMS
+make                         # bin/usage-stats
+make install                 # ~/.local/bin/usage-stats, a launcher entry and the icon
+make run                     # build and start
+make test                    # the tests
+make screenshots             # retake docs/screenshots/*.png with sample data (headless KWin)
+make release VERSION=0.1.0   # dist/usage-stats-0.1.0-linux-amd64.tar.gz and SHA256SUMS
 ```
 
-`release` builds amd64 with the usual cgo GTK backend and arm64 with Wails' cgo-free backend (`-tags purego`), which
-cross-compiles without an arm64 toolchain. Attach the two tarballs and `SHA256SUMS` to a GitHub release.
+`blood` can use a lot of memory. A build of this app peaks at about 800 MB.
 
 Start it from the launcher. While it runs it keeps `~/.config/autostart/usage-stats.desktop`, so if the session ends
 with the app open, it starts again at login (with the window shown or hidden as you left it). **Quit** in the tray
@@ -134,10 +129,14 @@ sign-in.
 | Service | Token | Endpoints | Notes |
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/.credentials.json` | `api.anthropic.com/api/oauth/usage?cedar_ember=1` | Internal endpoint behind `/usage`. Sends Claude Code's User-Agent, because the server only reports limit resets to the CLI. [Details](docs/research/claude-usage.md) |
-| OpenCode | `opencode.db`, table `credential` (read-only, via `sqlite3`) | `opencode.ai/zen/go/v1/usage`, `opencode.ai/console/api/billing/status` | The balance endpoint is internal to the Console. The balance is read once a minute. [Details](docs/research/opencode-usage.md) |
+| OpenCode | `opencode.db`, table `credential` (read-only, via `sqlite3`) | `opencode.ai/zen/go/v1/usage`, `opencode.ai/console/api/billing/status` | The balance endpoint is internal to the Console. The balance is read together with the limits. [Details](docs/research/opencode-usage.md) |
 
 Both services' endpoints are undocumented and can change or stop working without notice. The panel then shows an
 error and keeps the last numbers, dimmed.
+
+The requests go through the `curl` command, because Blood's own TLS isn't audited yet. The token reaches curl on its
+standard input, so it doesn't show up in the list of running processes. The window starts `usage-stats status` as a
+child process for each read, so it never waits for the network.
 
 ## Rate limits
 
@@ -156,43 +155,40 @@ Anthropic rate-limits the usage endpoint per account, and answers `429` with `Re
 ## Window manager
 
 The app is a native Wayland client, so it scales correctly on every monitor. A Wayland client can't keep itself above
-other windows, pin itself to desktops or place itself, so `internal/wm/kwin.go` asks KWin: it loads a one-shot KWin
+other windows, pin itself to desktops or place itself, so `app/kwin.blood` asks KWin: it loads a one-shot KWin
 script over D-Bus that sets keep-above, skip-taskbar, skip-switcher (Alt+Tab), the desktops and the position, and
 reports the window geometry back to the app over D-Bus. Wayland doesn't tell a client when it moves, so the position is
 read back on every refresh, on hide and on quit.
 
-## Appearance
-
-`docs/design/previews.html` shows every colour scheme, font, row style and date format, using the app's own
-`frontend/src/theme.css`. Pick a combination there and set it in `frontend/src/lib/appearance.ts`. The app uses
-`palette=breezemoss font=noto layout=row dates=relative`.
-
 ## Layout
 
 ```
-main.go, app.go            app, window, show/hide, settings
-cli.go                     `usage-stats status` and its JSON shape
-llms.txt                   instructions for AI agents
-tray.go                    tray icon, menu and tooltip
-internal/usage/            providers (claude.go, opencode.go, fake.go) and the poller
-internal/wm/               KWin scripting: keep above, desktops, position
-internal/config/           settings and window state
-internal/autostart/        login autostart entry
-internal/icon/             tray and app icon (two rings)
-frontend/                  Vue 3 + Vite UI (styles in src/theme.css)
-docs/design/previews.html  appearance picker
-docs/screenshots/          README screenshots (sample data; `wails3 task screenshots`)
-docs/research/             how the two services' usage data was found
-test/nested/               end-to-end checks in a headless nested KWin
-tools/genicon/             writes build/appicon.png
+app/main.blood        starts the command line or the app, and runs the window's loop
+app/cli.blood         `usage-stats status` and its JSON shape
+app/state.blood       the window's state and messages
+app/screen.blood      the texts in the window
+app/view.blood        draws the window: colours, sizes, icons
+app/desk.blood        what the app does outside its window
+app/bus.blood         a small D-Bus client
+app/tray.blood        tray icon, menu and tooltip; app/icon.blood draws the two rings
+app/kwin.blood        KWin scripting: keep above, desktops, position
+app/poller.blood      when each service is read, and the cache file
+app/claude.blood, app/opencode.blood, app/fake.blood, app/http.blood
+                      the services, sample data and the requests
+app/config.blood      settings and window state; app/autostart.blood is the login entry
+app/tests.blood       tests
+pkg/                  Blood's ui library, copied and patched (see pkg/README.md)
+llms.txt              instructions for AI agents
+docs/screenshots/     README screenshots (sample data; `make screenshots`)
+docs/research/        how the two services' usage data was found
+test/nested/          end-to-end checks in a headless nested KWin
 ```
-
-`frontend/bindings/` is generated by the build (`wails3 generate bindings`) and not kept in git.
 
 ## Tests
 
 ```sh
-wails3 task test                        # Go tests (incl. the CLI) and the frontend type check
+make test                               # everything that needs no desktop
+make nested                             # the checks below up to `offscreen`
 test/nested/run.sh look                 # screenshots (normal, compact); a resize is remembered
 test/nested/run.sh desktops             # pinning to all desktops or one, and back to it after a restart
 test/nested/run.sh tray                 # tray click show/hide, second launch, autostart kept on logout
