@@ -158,6 +158,29 @@ Wayland doesn't tell a client when it moves, so the position is read back on eve
 Two goroutines do the work in `app.go`. The main one owns the window and never waits. The desk one does what waits for
 KWin, one job after the other.
 
+## Three versions compared
+
+Up to 0.2.1 the app was Go with a [Wails](https://wails.io) (WebKitGTK) window. It was then rewritten twice: in
+[Blood](https://github.com/anomalyco/blood), and in plain Go, which is what `main` has now. The Blood version is kept
+on the [`blood-rewrite`](https://github.com/mikouaji/usage-stats/tree/blood-rewrite) branch for comparison and isn't
+developed further.
+
+| | Wails | Blood | Plain Go |
+| --- | ---: | ---: | ---: |
+| RAM (PSS) | 221 MB | 46 MB | **20 MB** |
+| GPU memory | 70 MB | 53 MB | **0** |
+| Start until the window appears | 214 ms | 83 ms | **27 ms** |
+| `status --cached` | 42 ms | **3.0 ms** | 3.2 ms |
+| Binary | 11.4 MB | **9.6 MB** | 10.8 MB |
+| Build from scratch | 43.6 s | 13.2 s | **6.4 s** |
+| Rebuild after a one-line change | 0.8 s (Vue: 2.3 s) | 1.5 s | **0.3 to 0.4 s** |
+| Peak memory of a build | 449 MB | 825 MB | **292 MB** |
+| App code, without tests | 4,159 lines | **3,866 lines** | 6,178 lines |
+| Library code copied into the repo | **0** | 81,309 lines | **0** |
+
+Measured in December 2026 on one x86-64 machine with Fedora 44, in a headless KWin with sample data; builds were
+limited to 4 threads. With real accounts the plain Go version used 25 MB.
+
 ## Layout
 
 ```
