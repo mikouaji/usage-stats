@@ -166,12 +166,12 @@ pub fn flip(mut s: usage.Settings, which: usage.Switch) {
 }
 
 /// Flips one setting from the tray menu. An open settings form shows it too, so that saving the
-/// form doesn't undo it.
+/// form doesn't undo it. Compact closes the form, to show the layout.
 pub fn App.flip_setting(mut a: usage.App, which: usage.Switch) {
     let next = a.config.settings
     flip(mut next, which)
     match which {
-        .Compact => a.draft.compact = next.compact
+        .Compact => a.in_settings = false
         .OnTop => a.draft.always_on_top = next.always_on_top
         .Desktops => a.draft.all_desktops = next.all_desktops
     }

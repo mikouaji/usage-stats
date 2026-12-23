@@ -417,6 +417,18 @@ test "window: the Compact button in the title bar also closes the settings" {
     }
 }
 
+test "window: Compact in the tray menu also closes the settings" {
+    provide { std.sys.Clock.Live } {
+        let a = app(usage.Settings {})
+        a.update(.TogglePage)
+        a.flip_setting(.Compact)
+        assert !a.in_settings && a.is_compact()
+        a.update(.TogglePage)
+        a.flip_setting(.Compact)
+        assert !a.in_settings && !a.is_compact()
+    }
+}
+
 test "window: a click dismisses the tooltip, also when its button goes away" {
     provide { std.sys.Clock.Live } {
         let a = app(usage.Settings {})
