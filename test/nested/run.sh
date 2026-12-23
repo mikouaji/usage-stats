@@ -29,6 +29,16 @@ OUT_DIR="$work/out" exec "$here/$scenario.sh" "$app"
 EOF
 chmod +x "$work/session.sh"
 
+# KDE services that start inside the session, such as ksecretd, outlive it. Each
+# holds memory and inotify instances, so stop everything that has the mark.
+export USAGE_STATS_NESTED="$work"
+cleanup() {
+  local pids
+  pids=$(grep -lzsFx "USAGE_STATS_NESTED=$work" /proc/[0-9]*/environ | cut -d/ -f3 | grep -vx "$$") || true
+  [ -z "$pids" ] || kill $pids 2>/dev/null || true
+}
+trap cleanup EXIT
+
 timeout 180 dbus-run-session -- env XDG_CONFIG_HOME="$work/cfg" \
   QT_LOGGING_RULES="kwin_scripting.debug=true;js.debug=true" \
   USAGE_STATS_FAKE="${USAGE_STATS_FAKE:-1}" kwin_wayland --virtual --xwayland --no-lockscreen --socket "wl-usage-stats-$$" \
