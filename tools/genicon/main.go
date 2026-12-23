@@ -4,6 +4,7 @@
 package main
 
 import (
+	"image/png"
 	"log"
 	"os"
 
@@ -11,8 +12,14 @@ import (
 )
 
 func main() {
-	png := icon.Rings(512, icon.Ring{Fraction: 0.62}, icon.Ring{Fraction: 0.35})
-	if err := os.WriteFile("build/appicon.png", png, 0o644); err != nil {
+	f, err := os.Create("build/appicon.png")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := png.Encode(f, icon.Rings(512, icon.Ring{Fraction: 0.62}, icon.Ring{Fraction: 0.35})); err != nil {
+		log.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
 		log.Fatal(err)
 	}
 }

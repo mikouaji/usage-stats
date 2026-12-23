@@ -5,14 +5,12 @@
 package icon
 
 import (
-	"bytes"
 	"image"
 	"image/color"
-	"image/png"
 	"math"
 )
 
-// Colours of the Breeze Moss palette (frontend/src/theme.css).
+// Colours of the Breeze Moss palette (internal/ui/theme.go).
 var (
 	track    = color.NRGBA{0xA1, 0xA9, 0xB1, 0x70}
 	normal   = color.NRGBA{0xA9, 0xD3, 0x7A, 0xFF}
@@ -45,8 +43,8 @@ var (
 	Hidden = Ring{Hidden: true}
 )
 
-// Rings renders a size×size PNG with the outer and inner ring.
-func Rings(size int, outer, inner Ring) []byte {
+// Rings draws a size×size icon with the outer and inner ring.
+func Rings(size int, outer, inner Ring) *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 	c := float64(size) / 2
 	bands := []struct {
@@ -93,9 +91,7 @@ func Rings(size int, outer, inner Ring) []byte {
 			img.SetNRGBA(x, y, out)
 		}
 	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	return img
 }
 
 // blend lays two partially covering colours over transparency.

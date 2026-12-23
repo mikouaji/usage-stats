@@ -4,277 +4,365 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"sync"
+	"os/exec"
+	"os/signal"
+	"syscall"
 	"time"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/events"
+	"github.com/godbus/dbus/v5"
 
 	"usage-stats/internal/autostart"
 	"usage-stats/internal/config"
+	"usage-stats/internal/instance"
+	"usage-stats/internal/ui"
 	"usage-stats/internal/usage"
+	"usage-stats/internal/wayland"
 	"usage-stats/internal/wm"
 )
 
 const (
 	appName   = "Usage Stats"
+	appID     = "local.usagestats.UsageStats"
 	minWidth  = 220
 	minHeight = 56
 	maxFit    = 900 // tallest height the window grows to on its own
 
-	// Events sent to the frontend.
-	eventUsage    = "usage:update"
-	eventSettings = "settings:update"
-	eventFit      = "window:fit"
-
-	// resizeGrace is how long after setting a size the window may still
-	// report older sizes while GTK and KWin settle.
-	resizeGrace = 1500 * time.Millisecond
 	// sizeSaveDelay waits for a drag-resize to end before writing the size.
 	sizeSaveDelay = 500 * time.Millisecond
+	// clockTick is how often the times left are worked out again.
+	clockTick = 15 * time.Second
 )
 
 // Width used until the user resizes the window in that mode.
 var defaultWidth = map[string]int{"normal": 360, "compact": 300}
 
-// AppService is bound to the frontend. It owns the window, the tray and the
-// poller.
-type AppService struct {
-	app    *application.App
-	window *application.WebviewWindow
-	tray   *tray
+// app connects the window, the tray and the poller. Two goroutines do its
+// work: the main one owns the window and never waits, and the desk one does
+// what waits for KWin, one job after the other.
+type app struct {
 	store  *config.Store
 	poller *usage.Poller
+	ctx    context.Context
+	quit   context.CancelFunc
 
-	mu       sync.Mutex
-	visible  bool
-	quitting bool
+	// Main goroutine.
+	main     *queue
+	win      *wayland.Window
+	view     *ui.View
+	tray     *trayIcon
+	resized  map[string]config.Size // sizes the user gave, not yet saved
+	sizeSave *time.Timer
+
+	// Desk goroutine.
+	desk *queue
 	// restoreDesktop is set until the first show: the window goes back to
 	// the desktop it was pinned to, instead of the one the user is on.
 	restoreDesktop bool
-	// ownSize is the last size this app set, and ownSizeAt when. A size
-	// change soon after is the app's own, not the user's.
-	ownSize   config.Size
-	ownSizeAt time.Time
-	sizeSave  *time.Timer
-	// userSized holds the modes the user has resized, before the size is
-	// written to the config.
-	userSized map[string]bool
 }
 
-func NewAppService(store *config.Store) *AppService {
-	s := &AppService{store: store, restoreDesktop: true, userSized: map[string]bool{}}
+// runApp runs the app until the user quits it or the session ends.
+func runApp(store *config.Store, autostarted bool) error {
+	a := &app{store: store, main: newQueue(), desk: newQueue(), resized: map[string]config.Size{}, restoreDesktop: true}
+	a.ctx, a.quit = signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer a.quit()
+
+	bus, err := dbus.ConnectSessionBus()
+	if err != nil {
+		log.Printf("no tray: %v", err)
+	} else {
+		defer bus.Close()
+		// Launching the app again (for example from the launcher) shows the
+		// window.
+		first, err := instance.Claim(bus, a.showSoon)
+		if err != nil {
+			log.Printf("single instance: %v", err)
+		} else if !first {
+			return nil
+		}
+	}
+
 	providers, cache := newProviders()
-	s.poller = usage.NewPoller(
+	a.poller = usage.NewPoller(
 		providers,
 		func() time.Duration { return store.Settings().RefreshInterval() },
 		cache,
-		s.onSnapshot,
+		func(snap usage.Snapshot) { a.main.add(func() { a.onSnapshot(snap) }) },
 	)
-	return s
-}
-
-// ---- Bound methods (called from the frontend) ----
-
-// Snapshot returns the latest usage data.
-func (s *AppService) Snapshot() usage.Snapshot { return s.poller.Snapshot() }
-
-// Refresh reads now every service that may be read: not backing off after a
-// rate limit and not read in the last minute. It returns the ids it skipped.
-func (s *AppService) Refresh() []string { return s.poller.Refresh() }
-
-// Settings returns the current settings.
-func (s *AppService) Settings() config.Settings { return s.store.Settings() }
-
-// SaveSettings stores the settings and applies them.
-func (s *AppService) SaveSettings(in config.Settings) (config.Settings, error) {
-	before := s.store.Settings()
-	out, err := s.store.UpdateSettings(func(cur *config.Settings) { *cur = in })
-	if err != nil {
-		return out, fmt.Errorf("saving settings failed: %w", err)
+	if err := a.openWindow(); err != nil {
+		return err
 	}
-	s.afterSettings(before, out)
-	return out, nil
-}
-
-// SetCompact switches between the full view and the two 5-hour bars.
-func (s *AppService) SetCompact(on bool) {
-	s.updateSettings(func(c *config.Settings) { c.Compact = on })
-}
-
-// Hide hides the window. The tray icon shows it again.
-func (s *AppService) Hide() { s.hide() }
-
-// FitHeight sizes the window to its content (CSS pixels) until the user
-// resizes it in the current mode.
-func (s *AppService) FitHeight(height int) {
-	if s.window == nil || height <= 0 {
-		return
-	}
-	mode := s.store.Settings().Mode()
-	if _, ok := s.store.Window().Sizes[mode]; ok {
-		return
-	}
-	// A resize by the user reflows the content and lands here first.
-	if s.userResized() {
-		return
-	}
-	s.mu.Lock()
-	sized := s.userSized[mode]
-	s.mu.Unlock()
-	if sized {
-		return
-	}
-	s.setSize(config.Size{W: defaultWidth[mode], H: min(max(height, minHeight), maxFit)})
-}
-
-// OpenURL opens a link in the default browser.
-func (s *AppService) OpenURL(url string) {
-	if err := s.app.Browser.OpenURL(url); err != nil {
-		log.Printf("open url: %v", err)
-	}
-}
-
-// Quit closes the app and removes the login autostart entry.
-func (s *AppService) Quit() { s.quit() }
-
-// ---- Setup ----
-
-func (s *AppService) attach(app *application.App, autostarted bool) {
-	s.app = app
-	win := s.store.Window()
-	mode := s.store.Settings().Mode()
-	initial := config.Size{W: defaultWidth[mode], H: 300}
-	if size, ok := win.Sizes[mode]; ok {
-		initial = size
-	}
-	s.ownSize = initial
-
-	s.window = app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:             "main",
-		Title:            appName,
-		Width:            initial.W,
-		Height:           initial.H,
-		MinWidth:         minWidth,
-		MinHeight:        minHeight,
-		Frameless:        true,
-		Hidden:           true,
-		BackgroundColour: application.NewRGB(0x20, 0x23, 0x26), // palette background
-		URL:              "/",
-	})
-	// Closing (Alt+F4) hides the window instead of quitting.
-	s.window.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-		s.mu.Lock()
-		quitting := s.quitting
-		s.mu.Unlock()
-		if !quitting {
-			e.Cancel()
-			go s.hide()
+	if bus != nil {
+		if t, err := newTrayIcon(bus, a); err != nil {
+			log.Printf("no tray: %v", err)
+		} else {
+			a.tray = t
 		}
-	})
-	s.window.OnWindowEvent(events.Linux.WindowDidResize, func(*application.WindowEvent) { s.userResized() })
-
-	s.tray = newTray(app, s)
-
+	}
+	a.onSnapshot(a.poller.Snapshot())
 	if err := autostart.Enable(); err != nil {
 		log.Printf("autostart: %v", err)
 	}
+	go a.poller.Run(a.ctx)
+	go a.runDesk()
 
 	// Started at login: come back the way the last session left the window.
-	if !autostarted || !win.HasState || win.Visible {
-		app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
-			go s.show()
-		})
+	if win := store.Window(); !autostarted || !win.HasState || win.Visible {
+		a.showSoon()
 	}
+	err = a.loop()
+	a.savePosition(a.win.Visible())
+	a.saveSizes()
+	return err
 }
 
-func (s *AppService) ServiceStartup(ctx context.Context, _ application.ServiceOptions) error {
-	go s.poller.Run(ctx)
+func (a *app) openWindow() error {
+	var err error
+	a.view, err = ui.New(ui.Actions{
+		Refresh:      a.poller.Refresh,
+		SetCompact:   a.setCompact,
+		SaveSettings: a.saveSettings,
+		Open:         openURL,
+		Hide:         func() { a.desk.add(a.hide) },
+		Quit:         a.quitSoon,
+	})
+	if err != nil {
+		return err
+	}
+	a.win, err = wayland.Open(wayland.Options{AppID: appID, Title: appName, MinWidth: minWidth, MinHeight: minHeight}, a.view.Draw)
+	if err != nil {
+		return err
+	}
+	a.view.Attach(a.win)
+	a.view.SetSettings(a.store.Settings())
 	return nil
 }
 
-func (s *AppService) updateSettings(fn func(*config.Settings)) {
-	before := s.store.Settings()
-	out, err := s.store.UpdateSettings(fn)
-	if err != nil {
-		log.Printf("settings: %v", err)
-	}
-	s.afterSettings(before, out)
-	s.app.Event.Emit(eventSettings, out)
-}
-
-func (s *AppService) afterSettings(before, out config.Settings) {
-	if s.tray != nil {
-		s.tray.syncChecks(out)
-	}
-	if before.AlwaysOnTop != out.AlwaysOnTop || before.AllDesktops != out.AllDesktops {
-		go s.place(false)
-	}
-	if before.RefreshMinutes != out.RefreshMinutes {
-		s.poller.Reschedule()
-	}
-	if before.Compact != out.Compact {
-		// Use the size the user gave this mode; otherwise the frontend fits
-		// the height to the new content.
-		if size, ok := s.store.Window().Sizes[out.Mode()]; ok {
-			s.setSize(size)
-		} else {
-			_, h := s.window.Size()
-			s.setSize(config.Size{W: defaultWidth[out.Mode()], H: h})
+// loop is the main goroutine's work.
+func (a *app) loop() error {
+	a.sizeSave = time.NewTimer(time.Hour)
+	a.sizeSave.Stop()
+	tick := time.NewTicker(clockTick)
+	defer tick.Stop()
+	for {
+		// Whatever happens may change the height of the content, except
+		// for the pointer moving and the messages that aren't events.
+		changed := true
+		select {
+		case <-a.ctx.Done():
+			return nil
+		case m, ok := <-a.win.Messages():
+			if !ok {
+				return a.win.Err()
+			}
+			changed = false
+			for _, e := range a.win.Handle(m) {
+				a.onEvent(e)
+				if _, moved := e.(wayland.Motion); !moved {
+					changed = true
+				}
+			}
+		case <-a.main.ready:
+			a.main.run()
+		case <-a.view.TipDue():
+			a.view.ShowTip()
+		case <-a.view.NoticeOver():
+			a.view.EndNotice()
+		case <-a.sizeSave.C:
+			a.saveSizes()
+		case <-tick.C:
+			a.win.Redraw()
+		}
+		if changed {
+			a.fit()
+		}
+		if a.view.Animating() {
+			a.win.Redraw()
 		}
 	}
 }
 
-// ---- Window state ----
-//
-// The methods below may wait up to a few seconds for KWin, so they run off
-// the GTK main loop.
+func (a *app) onEvent(e wayland.Event) {
+	switch e := e.(type) {
+	case wayland.Resize:
+		a.resized[a.store.Settings().Mode()] = config.Size{W: e.Width, H: e.Height}
+		a.sizeSave.Reset(sizeSaveDelay)
+	case wayland.Close:
+		// Closing (Alt+F4) hides the window instead of quitting.
+		a.desk.add(a.hide)
+	default:
+		a.view.Handle(e)
+	}
+}
 
-func (s *AppService) toggle() {
-	s.mu.Lock()
-	visible := s.visible
-	s.mu.Unlock()
-	if !visible {
-		s.show()
+// onSnapshot shows new numbers.
+func (a *app) onSnapshot(snap usage.Snapshot) {
+	a.view.SetSnapshot(snap)
+	if a.tray != nil {
+		a.tray.update(snap)
+	}
+	if !snap.Refreshing {
+		// A Wayland client is not told when it is moved, so the position is
+		// read back from KWin on every refresh.
+		a.desk.add(func() { a.savePosition(a.visible()) })
+	}
+}
+
+// openURL opens a link in the default browser.
+func openURL(url string) {
+	cmd := exec.Command("xdg-open", url)
+	if err := cmd.Start(); err != nil {
+		log.Printf("open url: %v", err)
+		return
+	}
+	go func() { _ = cmd.Wait() }()
+}
+
+// ---- Settings (main goroutine) ----
+
+// saveSettings stores the settings and applies them.
+func (a *app) saveSettings(in config.Settings) error {
+	before := a.store.Settings()
+	out, err := a.store.UpdateSettings(func(cur *config.Settings) { *cur = in })
+	if err != nil {
+		return fmt.Errorf("saving settings failed: %w", err)
+	}
+	a.applySettings(before, out)
+	return nil
+}
+
+func (a *app) updateSettings(fn func(*config.Settings)) {
+	before := a.store.Settings()
+	out, err := a.store.UpdateSettings(fn)
+	if err != nil {
+		log.Printf("settings: %v", err)
+	}
+	a.applySettings(before, out)
+}
+
+// setCompact switches between the full view and the two 5-hour bars.
+func (a *app) setCompact(on bool) {
+	a.updateSettings(func(c *config.Settings) { c.Compact = on })
+}
+
+func (a *app) applySettings(before, after config.Settings) {
+	a.view.SetSettings(after)
+	if a.tray != nil {
+		a.tray.syncChecks(after)
+	}
+	if before.AlwaysOnTop != after.AlwaysOnTop || before.AllDesktops != after.AllDesktops {
+		a.desk.add(func() { a.place(false) })
+	}
+	if before.RefreshMinutes != after.RefreshMinutes {
+		a.poller.Reschedule()
+	}
+}
+
+// ---- Size (main goroutine) ----
+
+// fit gives the window the size the user picked for the current mode, or
+// else one that shows all of the content.
+func (a *app) fit() {
+	mode := a.store.Settings().Mode()
+	size, ok := a.resized[mode]
+	if !ok {
+		size, ok = a.store.Window().Sizes[mode]
+	}
+	if !ok {
+		size.W = defaultWidth[mode]
+		size.H = min(max(a.view.Height(size.W), minHeight), maxFit)
+	}
+	a.win.SetSize(size.W, size.H)
+}
+
+// resetSize forgets the size the user gave the current mode.
+func (a *app) resetSize() {
+	mode := a.store.Settings().Mode()
+	delete(a.resized, mode)
+	_ = a.store.UpdateWindow(func(w *config.WindowState) { delete(w.Sizes, mode) })
+}
+
+func (a *app) saveSizes() {
+	if len(a.resized) == 0 {
+		return
+	}
+	_ = a.store.UpdateWindow(func(w *config.WindowState) {
+		for mode, size := range a.resized {
+			w.Sizes[mode] = size
+		}
+	})
+	clear(a.resized)
+}
+
+// ---- Showing and hiding (desk goroutine) ----
+
+func (a *app) runDesk() {
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.desk.ready:
+			a.desk.run()
+		}
+	}
+}
+
+// onMain runs fn on the main goroutine and waits for it. After the main loop
+// has ended it does nothing.
+func (a *app) onMain(fn func()) {
+	done := make(chan struct{})
+	a.main.add(func() { fn(); close(done) })
+	select {
+	case <-done:
+	case <-a.ctx.Done():
+	}
+}
+
+func (a *app) visible() (yes bool) {
+	a.onMain(func() { yes = a.win.Visible() })
+	return yes
+}
+
+func (a *app) showSoon()   { a.desk.add(a.show) }
+func (a *app) toggleSoon() { a.desk.add(a.toggle) }
+
+func (a *app) toggle() {
+	if !a.visible() {
+		a.show()
 		return
 	}
 	// On another desktop: bring it here instead of hiding it.
 	if st, err := wm.Run(wm.Options{}); err == nil && st.Found && !st.OnCurrentDesktop() {
-		s.place(false)
+		a.place(false)
 		return
 	}
-	s.hide()
+	a.hide()
 }
 
-func (s *AppService) show() {
-	if size, ok := s.store.Window().Sizes[s.store.Settings().Mode()]; ok {
-		s.setSize(size)
-	}
-	s.window.Show()
-	s.mu.Lock()
-	s.visible = true
-	s.mu.Unlock()
-	_ = s.store.UpdateWindow(func(w *config.WindowState) { w.Visible = true })
-	s.place(true)
+func (a *app) show() {
+	a.onMain(func() {
+		a.fit()
+		a.win.Show()
+	})
+	_ = a.store.UpdateWindow(func(w *config.WindowState) { w.Visible = true })
+	a.place(true)
+}
+
+func (a *app) hide() {
+	a.savePosition(a.visible())
+	a.onMain(a.win.Hide)
+	_ = a.store.UpdateWindow(func(w *config.WindowState) { w.Visible = false })
 }
 
 // place applies keep-above and the desktop setting, and with move puts the
 // window where the user left it. In single-desktop mode the first show after
 // start returns the window to the desktop it was pinned to; later it pins
 // the window to the desktop the user is on.
-func (s *AppService) place(move bool) {
-	settings := s.store.Settings()
-	win := s.store.Window()
-	s.mu.Lock()
-	restore := s.restoreDesktop && move
-	if move {
-		s.restoreDesktop = false
-	}
-	s.mu.Unlock()
-
+func (a *app) place(move bool) {
+	settings, win := a.store.Settings(), a.store.Window()
 	o := wm.Options{Apply: true, Above: settings.AlwaysOnTop, AllDesktops: settings.AllDesktops}
-	if restore {
+	if move && a.restoreDesktop {
 		o.DesktopID = win.DesktopID
+		a.restoreDesktop = false
 	}
 	if move && win.X != nil && win.Y != nil {
 		o.Move = true
@@ -286,23 +374,11 @@ func (s *AppService) place(move bool) {
 		return
 	}
 	if !settings.AllDesktops && st.Found && len(st.Desktops) == 1 {
-		_ = s.store.UpdateWindow(func(w *config.WindowState) { w.DesktopID = st.Desktops[0] })
+		_ = a.store.UpdateWindow(func(w *config.WindowState) { w.DesktopID = st.Desktops[0] })
 	}
 }
 
-func (s *AppService) hide() {
-	s.savePosition()
-	s.window.Hide()
-	s.mu.Lock()
-	s.visible = false
-	s.mu.Unlock()
-	_ = s.store.UpdateWindow(func(w *config.WindowState) { w.Visible = false })
-}
-
-func (s *AppService) savePosition() {
-	s.mu.Lock()
-	visible := s.visible
-	s.mu.Unlock()
+func (a *app) savePosition(visible bool) {
 	if !visible {
 		return
 	}
@@ -311,88 +387,15 @@ func (s *AppService) savePosition() {
 		return
 	}
 	x, y := st.Frame.X, st.Frame.Y
-	_ = s.store.UpdateWindow(func(w *config.WindowState) { w.X, w.Y = &x, &y })
+	_ = a.store.UpdateWindow(func(w *config.WindowState) { w.X, w.Y = &x, &y })
 }
 
-func (s *AppService) setSize(size config.Size) {
-	s.mu.Lock()
-	s.ownSize = size
-	s.ownSizeAt = time.Now()
-	s.mu.Unlock()
-	s.window.SetSize(size.W, size.H)
-}
-
-// resetSize forgets the size the user gave the current mode and fits the
-// window to its content again.
-func (s *AppService) resetSize() {
-	mode := s.store.Settings().Mode()
-	s.mu.Lock()
-	delete(s.userSized, mode)
-	s.mu.Unlock()
-	_ = s.store.UpdateWindow(func(w *config.WindowState) { delete(w.Sizes, mode) })
-	_, h := s.window.Size()
-	s.setSize(config.Size{W: defaultWidth[mode], H: h})
-	s.app.Event.Emit(eventFit)
-}
-
-// userResized reports whether the window size differs from the size this app
-// set last, which means the user resized it. It then saves the size for the
-// current mode, once the drag has settled.
-func (s *AppService) userResized() bool {
-	w, h := s.window.Size()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	own := s.ownSize
-	if w <= 0 || h <= 0 || time.Since(s.ownSizeAt) < resizeGrace || (abs(w-own.W) <= 2 && abs(h-own.H) <= 2) {
-		return false
-	}
-	s.ownSize = config.Size{W: w, H: h}
-	mode := s.store.Settings().Mode()
-	s.userSized[mode] = true
-	if s.sizeSave != nil {
-		s.sizeSave.Stop()
-	}
-	s.sizeSave = time.AfterFunc(sizeSaveDelay, func() {
-		_ = s.store.UpdateWindow(func(win *config.WindowState) { win.Sizes[mode] = config.Size{W: w, H: h} })
-	})
-	return true
-}
-
-func (s *AppService) quit() {
-	s.mu.Lock()
-	s.quitting = true
-	s.mu.Unlock()
-	s.savePosition()
+// quitSoon closes the app and removes the login autostart entry. Any other
+// end, such as the session's, keeps the entry, so that the app comes back at
+// the next login.
+func (a *app) quitSoon() {
 	if err := autostart.Disable(); err != nil {
 		log.Printf("autostart: %v", err)
 	}
-	s.app.Quit()
-}
-
-// onShutdown runs on every exit, including the session ending. It keeps the
-// autostart entry, so the app comes back at the next login.
-func (s *AppService) onShutdown() { s.savePosition() }
-
-// ---- Updates ----
-
-func (s *AppService) onSnapshot(snap usage.Snapshot) {
-	if s.app == nil {
-		return
-	}
-	s.app.Event.Emit(eventUsage, snap)
-	if s.tray != nil {
-		s.tray.update(snap)
-	}
-	if !snap.Refreshing {
-		// A Wayland client is not told when it is moved, so the position is
-		// read back from KWin on every refresh.
-		go s.savePosition()
-	}
-}
-
-func abs(n int) int {
-	if n < 0 {
-		return -n
-	}
-	return n
+	a.quit()
 }

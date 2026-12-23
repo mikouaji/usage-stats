@@ -5,81 +5,78 @@ import (
 	"math"
 	"strings"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/godbus/dbus/v5"
 
 	"usage-stats/internal/config"
 	"usage-stats/internal/icon"
+	"usage-stats/internal/tray"
 	"usage-stats/internal/usage"
 )
 
-// tray is the system tray icon, its menu and its tooltip.
-type tray struct {
-	item        *application.SystemTray
-	onTop       *application.MenuItem
-	allDesktops *application.MenuItem
-	compact     *application.MenuItem
+// Menu entries with a check mark.
+const (
+	menuCompact     = "Compact"
+	menuOnTop       = "Always on top"
+	menuAllDesktops = "Show on all desktops"
+)
 
-	lastIcon string
+const trayIconSize = 64
+
+// trayIcon is the system tray icon, its menu and its tooltip.
+type trayIcon struct {
+	*tray.Tray
+	lastIcon [2]icon.Ring
 	lastTip  string
 }
 
-// newTray builds the tray. Its actions run off the GTK main loop, because
-// some of them wait for KWin.
-func newTray(app *application.App, s *AppService) *tray {
-	settings := s.store.Settings()
-	t := &tray{}
-	menu := application.NewMenu()
-	menu.Add("Toggle").OnClick(func(*application.Context) { go s.toggle() })
-	menu.Add("Refresh now").OnClick(func(*application.Context) { s.poller.Refresh() })
-	menu.Add("Reset window size").OnClick(func(*application.Context) { s.resetSize() })
-	menu.AddSeparator()
-	t.compact = menu.AddCheckbox("Compact", settings.Compact).OnClick(func(ctx *application.Context) {
-		s.SetCompact(ctx.ClickedMenuItem().Checked())
-	})
-	t.onTop = menu.AddCheckbox("Always on top", settings.AlwaysOnTop).OnClick(func(ctx *application.Context) {
-		on := ctx.ClickedMenuItem().Checked()
-		s.updateSettings(func(c *config.Settings) { c.AlwaysOnTop = on })
-	})
-	t.allDesktops = menu.AddCheckbox("Show on all desktops", settings.AllDesktops).OnClick(func(ctx *application.Context) {
-		on := ctx.ClickedMenuItem().Checked()
-		s.updateSettings(func(c *config.Settings) { c.AllDesktops = on })
-	})
-	menu.AddSeparator()
-	menu.Add("Quit").OnClick(func(*application.Context) { go s.quit() })
-
-	t.item = app.SystemTray.New()
-	t.item.SetLabel(appName)
-	t.item.SetIcon(icon.Rings(64, icon.NoData, icon.NoData))
-	t.item.SetTooltip(appName)
-	t.item.SetMenu(menu)
-	t.item.OnClick(func() { go s.toggle() })
-	return t
-}
-
-// syncChecks shows the settings in the menu checkboxes.
-func (t *tray) syncChecks(settings config.Settings) {
-	t.onTop.SetChecked(settings.AlwaysOnTop)
-	t.allDesktops.SetChecked(settings.AllDesktops)
-	t.compact.SetChecked(settings.Compact)
-}
-
-// update redraws the icon and the tooltip. Called from the poller only, so
-// it needs no lock.
-func (t *tray) update(snap usage.Snapshot) {
-	outer, inner := trayRings(snap)
-	tip := trayTooltip(snap)
-	iconKey := fmt.Sprintf("%v/%v", outer, inner)
-	if tip != t.lastTip {
-		t.lastTip = tip
-		t.item.SetTooltip(tip)
-		// Wails publishes a new tooltip without the NewToolTip signal, which
-		// is what makes Plasma read it again. Setting the label sends
-		// NewTitle, and Plasma then re-reads the whole item, tooltip too.
-		t.item.SetLabel(appName)
+func newTrayIcon(bus *dbus.Conn, a *app) (*trayIcon, error) {
+	settings := a.store.Settings()
+	t := &trayIcon{lastIcon: [2]icon.Ring{icon.NoData, icon.NoData}, lastTip: trayTooltip(usage.Snapshot{})}
+	// The tray calls from its own goroutines.
+	flip := func(setting func(*config.Settings) *bool) func() {
+		return func() {
+			a.main.add(func() {
+				a.updateSettings(func(c *config.Settings) { on := setting(c); *on = !*on })
+			})
+		}
 	}
-	if iconKey != t.lastIcon {
-		t.lastIcon = iconKey
-		t.item.SetIcon(icon.Rings(64, outer, inner))
+	var err error
+	t.Tray, err = tray.New(bus, tray.Options{
+		ID: "usage-stats", Title: appName, Tooltip: t.lastTip,
+		Icon:     icon.Rings(trayIconSize, icon.NoData, icon.NoData),
+		Activate: a.toggleSoon,
+		Menu: []tray.Entry{
+			{Label: "Toggle", Click: a.toggleSoon},
+			{Label: "Refresh now", Click: func() { a.poller.Refresh() }},
+			{Label: "Reset window size", Click: func() { a.main.add(a.resetSize) }},
+			{},
+			{Label: menuCompact, Checkable: true, Checked: settings.Compact, Click: flip(func(c *config.Settings) *bool { return &c.Compact })},
+			{Label: menuOnTop, Checkable: true, Checked: settings.AlwaysOnTop, Click: flip(func(c *config.Settings) *bool { return &c.AlwaysOnTop })},
+			{Label: menuAllDesktops, Checkable: true, Checked: settings.AllDesktops, Click: flip(func(c *config.Settings) *bool { return &c.AllDesktops })},
+			{},
+			{Label: "Quit", Click: func() { a.main.add(a.quitSoon) }},
+		},
+	})
+	return t, err
+}
+
+// syncChecks shows the settings in the menu's check marks.
+func (t *trayIcon) syncChecks(settings config.Settings) {
+	t.SetChecked(menuCompact, settings.Compact)
+	t.SetChecked(menuOnTop, settings.AlwaysOnTop)
+	t.SetChecked(menuAllDesktops, settings.AllDesktops)
+}
+
+// update shows new numbers in the icon and the tooltip.
+func (t *trayIcon) update(snap usage.Snapshot) {
+	outer, inner := trayRings(snap)
+	if rings := [2]icon.Ring{outer, inner}; rings != t.lastIcon {
+		t.lastIcon = rings
+		t.SetIcon(icon.Rings(trayIconSize, outer, inner))
+	}
+	if tip := trayTooltip(snap); tip != t.lastTip {
+		t.lastTip = tip
+		t.SetTooltip(tip)
 	}
 }
 

@@ -10,8 +10,8 @@ import (
 // Status of one provider's last read.
 const (
 	StatusOK           = "ok"
-	StatusError        = "error"        // the last read failed; Limits may hold older data
-	StatusUnconfigured = "unconfigured" // installed, but needs setup (a sign-in) before it can read anything
+	StatusError        = "error"         // the last read failed; Limits may hold older data
+	StatusUnconfigured = "unconfigured"  // installed, but needs setup (a sign-in) before it can read anything
 	StatusNotInstalled = "not_installed" // the service's CLI isn't on this machine; the report is not shown
 )
 
@@ -52,7 +52,7 @@ type Limit struct {
 // weekly or monthly reset that has since passed, it rolls on to the next
 // reset: a month later for monthly windows, WindowSeconds later for weekly
 // ones. A 5-hour window starts again only with the next request, so its
-// time stays. frontend/src/lib/format.ts nextReset follows the same rule.
+// time stays.
 func (l Limit) NextReset(now time.Time) *time.Time {
 	if l.ResetsAt == nil || l.ResetsAt.After(now) || l.Window == WindowFiveHour || l.WindowSeconds <= 0 {
 		return l.ResetsAt

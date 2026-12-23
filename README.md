@@ -36,8 +36,9 @@ service with its 5-hour usage and reset time.
 ## Requirements
 
 - **KDE Plasma 6 on Wayland.** Always-on-top, desktop pinning and the saved position go through KWin. On another
-  desktop environment the window still works, without those.
-- **GTK 4 and WebKitGTK 6 at runtime** (Fedora 40+, Debian 13, Ubuntu 24.04+, Arch).
+  Wayland desktop the window still works, without those. There is no X11 version.
+- **`fc-match`** (fontconfig, part of every desktop) and preferably the Noto Sans font. No other libraries: the binary
+  is static.
 - **`sqlite3`** on the `PATH`, to read the OpenCode sign-in.
 - **The CLIs, signed in:** Claude Code with a Claude subscription, and/or OpenCode with an OpenCode Console sign-in
   (`opencode auth login`, then pick OpenCode). You only need the one(s) you use: a
@@ -54,34 +55,23 @@ tar -xzf usage-stats-*-linux-amd64.tar.gz -C ~/.local/bin usage-stats
 ~/.local/bin/usage-stats
 ```
 
-Or build from source and run `wails3 task install`, which also adds a launcher entry and the icon.
+Or build from source and run `make install`, which also adds a launcher entry and the icon.
 
 ## Build from source
 
-Needs Go 1.26+, pnpm, [`wails3`](https://v3.wails.io) (v3 nightly), the GTK 4 and WebKitGTK 6 development packages,
-and a C compiler.
+Needs Go 1.26+ and `make`, no C compiler and no headers.
 
 ```sh
-# Fedora
-sudo dnf install gtk4-devel webkitgtk6.0-devel sqlite gcc
-# Debian / Ubuntu
-sudo apt install libgtk-4-dev libwebkitgtk-6.0-dev sqlite3 build-essential
-
-go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0-nightly.20261205
+make                         # bin/usage-stats
+make install                 # ~/.local/bin/usage-stats, a launcher entry and the icon
+make run                     # build and start
+make test                    # go vet and the tests
+make icon                    # redraw build/appicon.png
+make screenshots             # retake docs/screenshots/*.png with sample data (headless KWin)
+make release VERSION=0.1.0   # dist/usage-stats-0.1.0-linux-{amd64,arm64}.tar.gz and SHA256SUMS
 ```
 
-```sh
-wails3 task build     # bin/usage-stats
-wails3 task install   # ~/.local/bin/usage-stats, a launcher entry and the icon
-wails3 task run       # build and start
-wails3 task test      # Go tests and the frontend type check
-wails3 task icon      # redraw build/appicon.png
-wails3 task screenshots   # retake docs/screenshots/*.png with sample data (headless KWin)
-wails3 task release VERSION=0.1.0   # dist/usage-stats-0.1.0-linux-{amd64,arm64}.tar.gz and SHA256SUMS
-```
-
-`release` builds amd64 with the usual cgo GTK backend and arm64 with Wails' cgo-free backend (`-tags purego`), which
-cross-compiles without an arm64 toolchain. Attach the two tarballs and `SHA256SUMS` to a GitHub release.
+Attach the two tarballs of `release` and `SHA256SUMS` to a GitHub release.
 
 Start it from the launcher. While it runs it keeps `~/.config/autostart/usage-stats.desktop`, so if the session ends
 with the app open, it starts again at login (with the window shown or hidden as you left it). **Quit** in the tray
@@ -153,59 +143,61 @@ Anthropic rate-limits the usage endpoint per account, and answers `429` with `Re
 - while a read fails, keeps showing the previous numbers, dimmed, with "as of HH:MM" in the header. A weekly or
   monthly window that has reset since then shows its next reset time.
 
-## Window manager
+## The window
 
-The app is a native Wayland client, so it scales correctly on every monitor. A Wayland client can't keep itself above
-other windows, pin itself to desktops or place itself, so `internal/wm/kwin.go` asks KWin: it loads a one-shot KWin
-script over D-Bus that sets keep-above, skip-taskbar, skip-switcher (Alt+Tab), the desktops and the position, and
-reports the window geometry back to the app over D-Bus. Wayland doesn't tell a client when it moves, so the position is
-read back on every refresh, on hide and on quit.
+There is no toolkit. `internal/wayland` speaks the Wayland protocol over its socket: the window, tooltips, mouse,
+keyboard and fractional scaling. `internal/ui` lays out and paints the content on the CPU, with the shapes and text of
+`internal/draw`, into memory shared with the compositor. It paints only when something changed, so an idle window uses
+no CPU. Colours, sizes and icons are in `internal/ui/theme.go`.
 
-## Appearance
+A Wayland client can't keep itself above other windows, pin itself to desktops or place itself, so
+`internal/wm/kwin.go` asks KWin: it loads a one-shot KWin script over D-Bus that sets keep-above, skip-taskbar,
+skip-switcher (Alt+Tab), the desktops and the position, and reports the window geometry back to the app over D-Bus.
+Wayland doesn't tell a client when it moves, so the position is read back on every refresh, on hide and on quit.
 
-`docs/design/previews.html` shows every colour scheme, font, row style and date format, using the app's own
-`frontend/src/theme.css`. Pick a combination there and set it in `frontend/src/lib/appearance.ts`. The app uses
-`palette=breezemoss font=noto layout=row dates=relative`.
+Two goroutines do the work in `app.go`. The main one owns the window and never waits. The desk one does what waits for
+KWin, one job after the other.
 
 ## Layout
 
 ```
-main.go, app.go            app, window, show/hide, settings
-cli.go                     `usage-stats status` and its JSON shape
-llms.txt                   instructions for AI agents
-tray.go                    tray icon, menu and tooltip
-internal/usage/            providers (claude.go, opencode.go, fake.go) and the poller
-internal/wm/               KWin scripting: keep above, desktops, position
-internal/config/           settings and window state
-internal/autostart/        login autostart entry
-internal/icon/             tray and app icon (two rings)
-frontend/                  Vue 3 + Vite UI (styles in src/theme.css)
-docs/design/previews.html  appearance picker
-docs/screenshots/          README screenshots (sample data; `wails3 task screenshots`)
-docs/research/             how the two services' usage data was found
-test/nested/               end-to-end checks in a headless nested KWin
-tools/genicon/             writes build/appicon.png
+main.go, app.go      app, show/hide, sizes, settings
+cli.go               `usage-stats status` and its JSON shape
+llms.txt             instructions for AI agents
+tray.go              what the tray icon, its menu and its tooltip show
+internal/ui/         the content of the window: texts, layout, mouse and keyboard
+internal/draw/       shapes and text on an image
+internal/wayland/    the window on the screen
+internal/tray/       the tray icon and menu on D-Bus
+internal/usage/      providers (claude.go, opencode.go, fake.go) and the poller
+internal/wm/         KWin scripting: keep above, desktops, position
+internal/config/     settings and window state
+internal/instance/   one running copy; a second launch shows the first one's window
+internal/autostart/  login autostart entry
+internal/icon/       tray and app icon (two rings)
+docs/screenshots/    README screenshots (sample data; `make screenshots`)
+docs/research/       how the two services' usage data was found
+test/nested/         end-to-end checks in a headless nested KWin
+tools/genicon/       writes build/appicon.png
 ```
-
-`frontend/bindings/` is generated by the build (`wails3 generate bindings`) and not kept in git.
 
 ## Tests
 
 ```sh
-wails3 task test                        # Go tests (incl. the CLI) and the frontend type check
+make test                               # everything that needs no desktop
+make nested                             # the checks below up to `scale`
 test/nested/run.sh look                 # screenshots (normal, compact); a resize is remembered
 test/nested/run.sh desktops             # pinning to all desktops or one, and back to it after a restart
 test/nested/run.sh tray                 # tray click show/hide, second launch, autostart kept on logout
 test/nested/run.sh menu                 # tray menu checkboxes, Compact fits and back, Quit removes autostart
 test/nested/run.sh tooltip              # tray tooltip lines and the signal Plasma re-reads it on
 test/nested/run.sh offscreen            # a saved position on no screen is ignored
+test/nested/run.sh scale                # screenshots at 125%, 175% and 200%, changed while the app runs
 USAGE_STATS_FAKE=ratelimited test/nested/run.sh stale   # screenshot of a rate-limited Claude with its previous numbers
 ```
 
 The nested tests run the app in a headless KWin with its own D-Bus and config, so nothing opens on your screen. They
-use sample data, so they make no requests to Anthropic or OpenCode. They run the app at 100% scaling: the headless
-KWin's `--scale` enlarges the virtual screen but doesn't scale the app, so fractional scaling is only checked on a real
-desktop. KWin state lines go to the journal:
+use sample data, so they make no requests to Anthropic or OpenCode. KWin state lines go to the journal:
 `journalctl --user --since -5min | grep INSPECT`.
 
 `USAGE_STATS_FAKE=1 ./bin/usage-stats` runs the app with the same sample data; `USAGE_STATS_FAKE=ratelimited` shows

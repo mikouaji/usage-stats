@@ -75,10 +75,10 @@ Suggested use: before a long task, check `limits` with `window` `five_hour` and 
 
 ## Requirements
 
-- Linux, with GTK 4 and WebKitGTK 6 installed (the CLI is the same binary as the tray app). The CLI needs no display or desktop session, so it works over SSH and in headless agent sandboxes that can read the user's home directory.
+- Linux on x86-64 or arm64. The CLI is the same binary as the tray app, and it is static, so it needs no libraries. The CLI needs no display or desktop session, so it works over SSH and in headless agent sandboxes that can read the user's home directory.
 - `sqlite3` on the `PATH`, for OpenCode.
 - The signed-in CLIs on the same machine and user: Claude Code (`claude auth login`, with a Claude subscription) and/or OpenCode (`opencode auth login`, OpenCode Console). It reads their stored sign-ins and never refreshes or copies them.
-- The tray app additionally needs KDE Plasma 6.
+- The tray app additionally needs KDE Plasma 6 on Wayland.
 
 ## Docs
 
