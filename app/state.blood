@@ -110,6 +110,9 @@ pub fn App.note(mut a: usage.App, text: str) {
 pub fn App.is_compact(a: usage.App) -> bool { a.config.settings.compact && !a.in_settings }
 
 pub fn App.update(mut a: usage.App, move m: usage.Msg) needs { std.sys.Clock } {
+    // A click dismisses the tooltip. Its button may be gone after it, and then never says that the
+    // pointer left.
+    if !(m is .Tick || m is .Nothing || m is .Over { .. } || m is .Resized { .. }) { a.tip = .None }
     match move m {
         .Tick | .Nothing => ()
         .Hide => a.actions.push(.Hide)

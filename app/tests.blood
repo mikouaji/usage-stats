@@ -417,6 +417,17 @@ test "window: the Compact button in the title bar also closes the settings" {
     }
 }
 
+test "window: a click dismisses the tooltip, also when its button goes away" {
+    provide { std.sys.Clock.Live } {
+        let a = app(usage.Settings {})
+        a.update(.Over { tip: usage.Tip { text: "Compact", x: 0.0, y: 0.0, h: 24.0 } })
+        a.update(.Tick)
+        assert a.tip is .Some(_)
+        a.update(.Compact { on: true })
+        assert a.tip is .None
+    }
+}
+
 test "window: the pace tick and its tooltip" {
     provide { std.sys.Clock.Fixed } {
         let r = good_claude()
