@@ -407,6 +407,16 @@ test "window: a tray switch isn't undone by saving an open settings form" {
     }
 }
 
+test "window: the Compact button in the title bar also closes the settings" {
+    provide { std.sys.Clock.Live } {
+        let a = app(usage.Settings {})
+        a.update(.TogglePage)
+        a.update(.Compact { on: true })
+        assert !a.in_settings && a.is_compact()
+        assert a.size.w == usage.default_width(true)
+    }
+}
+
 test "window: the pace tick and its tooltip" {
     provide { std.sys.Clock.Fixed } {
         let r = good_claude()

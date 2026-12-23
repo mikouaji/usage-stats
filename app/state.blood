@@ -115,7 +115,10 @@ pub fn App.update(mut a: usage.App, move m: usage.Msg) needs { std.sys.Clock } {
         .Hide => a.actions.push(.Hide)
         .Escape => { if a.in_settings { a.in_settings = false } else { a.actions.push(.Hide) } }
         .Refresh => a.actions.push(.Refresh)
-        .Compact { on } => a.apply(usage.Settings { compact: on, ..a.config.settings })
+        .Compact { on } => {
+            a.in_settings = false
+            a.apply(usage.Settings { compact: on, ..a.config.settings })
+        }
         .TogglePage => {
             a.in_settings = !a.in_settings
             a.draft = a.config.settings
